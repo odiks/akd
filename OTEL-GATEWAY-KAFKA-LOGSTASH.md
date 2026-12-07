@@ -1,21 +1,21 @@
-# Journaux Windows avec OpenTelemetry Collector Contrib : agent → gateway → Kafka / Logstash
+# Journaux Windows avec OpenTelemetry Collector Contrib : agent → gateway → Kafka ← Logstash → Elasticsearch
 
-*Lab elk-lab. Test du 2026-12-01 (architectures A et B), mis à jour le 2026-12-07 : config agent `configotel-win-modif.yml`,
-gateway en mode relais, transformation `snr` sur les gateways, chemin B brut.*
+*Lab elk-lab. Test des architectures le 2026-12-01 ; architecture retenue et configuration actuelle au 2026-12-07.*
 
-| | Architecture | Data stream actuel |
-|---|---|---|
-| **A** | agent Contrib → gateway Contrib → **Kafka** ← Logstash → Elasticsearch | `logs-windowseventlogreceiver_gw_kafka.otel-default` |
-| **B** | agent Contrib → gateway Contrib → **Logstash** (HTTP) → Elasticsearch | `logs-windows.gw_http_raw-default` (enveloppes OTLP brutes, Ruby désactivé) |
-
-**Conclusion : A est l'architecture à retenir.** B fonctionne, mais seulement avec des réglages fragiles. Avec les réglages par défaut, B a fait planter Logstash (manque de mémoire) et perdu environ 18 000 événements. En HTTP, Logstash reçoit des lots OTLP qu'il doit découper lui-même ; par Kafka (encodage `raw`), il reçoit un document par événement.
+**Architecture retenue :** agent OTel Contrib (Windows) → gateway OTel Contrib → **Kafka** ← Logstash → Elasticsearch.
+Destination : `logs-windowseventlogreceiver_gw_kafka.otel-default` (vue Kibana « Windows – agent OTel via gateway A (Kafka) »).
+Messages Kafka consultables dans **Redpanda Console** : http://localhost:8080.
 
 **État au 2026-12-07 :**
-- **agent** (win11-elk) : votre config [windows/configotel-win-modif.yml](../windows/configotel-win-modif.yml) — 33 récepteurs filtrés par XPath, `filter/security`, identité et classification en ressource, envoi aux deux gateways ;
-- **gateways** : mode **relais** (`GW_MODE=passthrough`) : `transform/snr` puis `transform/passthrough` ; l'événement est transmis tel que l'agent le produit ;
-- **Logstash** : A lit Kafka tel quel ; B reçoit les enveloppes OTLP sans les découper (partie Ruby en commentaire).
+- **agent** (win11-elk) : un fichier, [windows/configotel-win-modif.yml](../windows/configotel-win-modif.yml) — 33 récepteurs filtrés par XPath, `filter/security`, identité et classification du poste en ressource, **`transform/snr`** (ligne Snare), envoi à la gateway ;
+- **gateway** : un fichier, [otel-gateway/gateway.yaml](../otel-gateway/gateway.yaml) — réception TLS + jeton, `transform/passthrough` (tout l'événement dans le body), Kafka en encodage `raw` ;
+- **Kafka** : conteneur `kafka-lab`, topic `windows-eventlog` ; **Redpanda Console** : conteneur `redpanda-console` ;
+- **Logstash** : pipeline `pool1-gw_kafka_in` (logstash-1 et logstash-2), lecture en `codec => json`, aucune transformation des messages complets ; un message **brut** (sans `data_stream`) est daté avec `system_time` et envoyé dans `logs-windows.gw_kafka_raw-default` ;
+- **Elasticsearch** : cluster recréé le 07/12 (fin de la licence d'essai), nouvelle licence d'essai jusqu'au 06/01/2027.
 
-Cette doc est générée : modifier `docs/OTEL-GATEWAY-KAFKA-LOGSTASH.src.md`, puis `python3 docs/render-otel-gateway-doc.py`. Les configurations de la section « Configurations complètes » sont recopiées depuis les fichiers en place.
+**Abandonné :** gateway B (gateway → Logstash en HTTP, sans Kafka), mode Winlogbeat de la gateway, transformation `snr` sur la gateway. Les fichiers correspondants ont été supprimés le 07/12 (archive hors dépôt).
+
+Cette doc est générée : modifier `docs/OTEL-GATEWAY-KAFKA-LOGSTASH.src.md`, puis `python3 docs/render-otel-gateway-doc.py`. Les configurations sont recopiées depuis les fichiers en place.
 
 ---
 
@@ -23,7 +23,7 @@ Cette doc est générée : modifier `docs/OTEL-GATEWAY-KAFKA-LOGSTASH.src.md`, p
 
 1. [Objectif et principes](#1-objectif-et-principes)
 2. [Architecture](#2-architecture)
-3. [Modèle de données OTel et modes de la gateway](#3-modèle-de-données-otel-et-modes-de-la-gateway)
+3. [Modèle de données OTel, transport et exemples](#3-modèle-de-données-otel-transport-et-exemples)
 4. [Composants et emplacements](#4-composants-et-emplacements)
 5. [Sécurité : aucun certificat client](#5-sécurité--aucun-certificat-client)
 6. [Mise en place pas à pas](#6-mise-en-place-pas-à-pas)
@@ -39,20 +39,18 @@ Cette doc est générée : modifier `docs/OTEL-GATEWAY-KAFKA-LOGSTASH.src.md`, p
 
 ## 1. Objectif et principes
 
-**Objectif.** Collecter les journaux d'événements Windows sur chaque host avec OpenTelemetry Collector **Contrib**, la distribution communautaire, sans composant Elastic. Les envoyer à une gateway OTel, puis à Logstash, directement ou par Kafka. Les documents doivent avoir les **champs Winlogbeat**, et Logstash doit avoir le moins de travail possible.
+**Objectif.** Collecter les journaux d'événements Windows sur chaque host avec OpenTelemetry Collector **Contrib** (distribution communautaire, sans composant Elastic), les envoyer à une gateway OTel, puis à Logstash par Kafka. Logstash doit avoir le moins de travail possible.
 
-**Répartition du travail entre les niveaux :**
+**Répartition du travail :**
 
 | Niveau | Rôle | Pourquoi |
 |---|---|---|
-| **Agent** (sur chaque host) | lire les journaux, résoudre les SID, poser l'identité du host (`host.name`, `agent.*`), garder le signet et la file d'envoi sur disque, envoyer | Ces tâches exigent un accès local. La configuration reste légère et stable, ce qui évite de redéployer sur des milliers de hosts. |
-| **Gateway** | les transformations communes (ligne `snr`, champs `event.*`), puis la mise en forme pour le transport : soit le format Winlogbeat (mode `winlogbeat`), soit l'événement OTel tel quel (mode relais) ; envoi vers Kafka ou Logstash | Un changement de format se redéploie sur N gateways et non sur tout le parc. Le CPU se mesure et se dimensionne en un seul point. |
-| **Logstash** | A : lire Kafka en `codec => json`. B : déballer l'enveloppe OTLP | Le document arrive déjà prêt : pas de `de_dot`, `date`, `split` ni `mutate` de format. |
+| **Agent** (chaque host) | lire et filtrer les journaux (requêtes XPath, `filter/security`), poser l'identité et la classification du poste (ressource), calculer la ligne `snr` et les champs `event.*`, garder file d'envoi et jeton, envoyer | accès local nécessaire ; données métier produites à la source |
+| **Gateway** | authentifier les agents, **adapter au transport** : ranger tout l'événement OTel dans le body (Kafka `raw` n'envoie que le body), choisir la destination, envoyer à Kafka | le format de transport est une contrainte de la sortie : il se change sur N gateways, pas sur tout le parc |
+| **Kafka** | tampon, rejeu, répartition entre Logstash | Logstash reçoit un document par événement, sans découpage |
+| **Logstash** | lire Kafka en `codec => json`, transmettre à Elasticsearch | le document arrive prêt |
 
-**Contraintes de Contrib qui imposent l'architecture :**
-- Contrib n'a **pas d'exportateur `logstash`** (le protocole Beats est propre à Elastic).
-- Logstash n'a **pas d'entrée OTLP**.
-- Seul **Kafka** est donc un protocole propre commun aux deux. Sinon, il faut passer par OTLP/HTTP en JSON vers l'entrée `http` de Logstash, avec du Ruby.
+**Pourquoi Kafka :** Contrib n'a pas d'exportateur `logstash` (protocole Beats) et Logstash n'a pas d'entrée OTLP. Kafka en encodage `raw` est le seul lien propre : un message JSON par événement. La voie HTTP (gateway B) envoie des lots OTLP que Logstash doit découper en Ruby, avec un risque mémoire (voir 9.1).
 
 ---
 
@@ -65,50 +63,35 @@ Cette doc est générée : modifier `docs/OTEL-GATEWAY-KAFKA-LOGSTASH.src.md`, p
  │ config windows/configotel-win-modif.yml                        │
  │   33 récepteurs windows_event_log (requêtes XPath, Suppress)    │
  │   filter/security → resource/agent → attributes/elasticsearch  │
- │   → batch                                                      │
- └───────────┬──────────────────────────────────┬────────────────┘
-             │ OTLP gRPC 4317                    │ OTLP gRPC 5317
-             │ TLS serveur + jeton bearer        │ TLS serveur + jeton bearer
-             ▼                                   ▼
- ┌──────────────────── machine OrbStack otel-gateway (192.168.139.138) ────────────────────┐
- │ otelcol-gw-a (2 cœurs)                    │ otelcol-gw-b (2 cœurs)                       │
- │ memory_limiter → transform/snr            │ memory_limiter → transform/snr               │
- │ → transform/passthrough → batch           │ → transform/passthrough → batch(100)         │
- │ kafka exporter, encoding raw              │ otlp_http JSON                               │
- └───────────┬───────────────────────────────┴──────────────┬──────────────────────────────┘
-             │ 1 message JSON = 1 événement                  │ 1 requête = 1 lot OTLP (≤ 100 événements)
-             ▼                                               ▼
- ┌──────────────────────────┐                  ┌──────────────────────────────────┐
- │ Kafka 3.9.1 (kafka-lab)  │                  │ logstash-1:5048                   │
- │ topic windows-eventlog   │                  │ pool1-gw_http_in (http, Ruby      │
- │ 6 partitions             │                  │ en commentaire : lot non découpé)  │
- └────────────┬─────────────┘                  └──────────────┬───────────────────┘
-              │ groupe logstash-pool1-gw                       │
-              ▼                                                │
- ┌──────────────────────────────────┐                          │
- │ logstash-1 + logstash-2          │                          │
- │ pool1-gw_kafka_in (codec json)   │                          │
- └────────────┬─────────────────────┘                          │
-              └──────────► pool1-elasticsearch_out ◄────────────┘
-                          (data_stream_auto_routing, file persistée)
-                                       │
-                                       ▼
-   A : logs-windowseventlogreceiver_gw_kafka.otel-default     B : logs-windows.gw_http_raw-default
+ │   → transform/snr → batch                                      │
+ └──────────────────────────────┬────────────────────────────────┘
+                                │ OTLP gRPC 4317 — TLS serveur + jeton bearer
+                                ▼
+ ┌──────────── machine OrbStack otel-gateway (192.168.139.138) ────────────┐
+ │ otelcol-gateway — config otel-gateway/gateway.yaml                       │
+ │ memory_limiter → transform/passthrough → batch → kafka (encoding raw)    │
+ └──────────────────────────────┬──────────────────────────────────────────┘
+                                │ 1 message JSON = 1 événement
+                                ▼
+ ┌──────────────────────────────┐        ┌──────────────────────────────┐
+ │ Kafka 3.9.1 (kafka-lab)      │◄───────│ Redpanda Console (:8080)      │
+ │ topic windows-eventlog (×6)  │        │ lecture des messages          │
+ └──────────────┬───────────────┘        └──────────────────────────────┘
+                │ groupe logstash-pool1-gw
+                ▼
+ ┌──────────────────────────────────┐
+ │ logstash-1 + logstash-2          │
+ │ pool1-gw_kafka_in (codec json)   │ → pool1-elasticsearch_out (data_stream_auto_routing)
+ └──────────────┬───────────────────┘
+                ▼
+     logs-windowseventlogreceiver_gw_kafka.otel-default
 ```
 
-Pour le test, l'agent envoie **les mêmes événements aux deux gateways**, ce qui permet une comparaison événement par événement. En production, un agent n'a qu'un exportateur, pointé sur la VIP des gateways.
-
-**Historique des destinations :**
-
-| Période | Mode gateway | A | B |
-|---|---|---|---|
-| 01/12 → 04/12 | `winlogbeat` | `logs-windows.gw_kafka-default` | `logs-windows.gw_logstash-default` |
-| 04/12 | relais, avant séparation | `logs-windowseventlogreceiver.otel-default` (A et B mélangés, **supprimé**) | idem |
-| depuis le 04/12 | relais + suffixe par gateway | `logs-windowseventlogreceiver_gw_kafka.otel-default` | `logs-windowseventlogreceiver_gw_logstash.otel-default` (Ruby actif), puis `logs-windows.gw_http_raw-default` (Ruby en commentaire) |
+En production : un agent par host, un pool de gateways derrière une VIP, Kafka à 3 brokers ou plus (voir 12).
 
 ---
 
-## 3. Modèle de données OTel et modes de la gateway
+## 3. Modèle de données OTel, transport et exemples
 
 ### 3.1 Les trois niveaux d'un log OTel
 
@@ -122,105 +105,1198 @@ ResourceLogs
           └─ attributes      les étiquettes de CET événement : data_stream.*, snr, event.code, log.record.original…
 ```
 
-| Partie | Contenu dans ce montage | Posé par |
+| Partie | Contenu dans ce montage | Posé par (agent) |
 |---|---|---|
-| `body` | l'événement Windows **décodé** : `channel`, `computer`, `event_id`, `record_id`, `provider`, `event_data`, `rendering_info` (message, keywords, level), `system_time`, `details`… | récepteur `windows_event_log` (agent) |
-| `resource.attributes` | `host.name`, `agent.type`, `agent.name`, `agent.id`, `agent.version`, `tags`, `environment` | `resource/agent` (agent) |
-| `attributes` | `data_stream.*`, `event.dataset`, `log.record.original` (XML brut) | `attributes/elasticsearch` et récepteur (agent) |
-| `attributes` (suite) | `snr`, `event.code`, `log.channel`, `event.provider`, `event.record_id`, `event.keywords`, `host.name` | `transform/snr` (**gateway**) |
+| `body` | l'événement Windows **décodé** : `channel`, `computer`, `event_id`, `record_id`, `provider`, `event_data`, `rendering_info`, `system_time`, `details`… | récepteur `windows_event_log` |
+| `resource.attributes` | `host.name`, `agent.type`, `agent.name`, `agent.id`, `agent.version`, `tags`, `environment` | `resource/agent` |
+| `attributes` | `data_stream.*`, `event.dataset` | `attributes/elasticsearch` |
+| `attributes` | `log.record.original` (XML brut) | récepteur (`include_log_record_original`) |
+| `attributes` | `snr`, `host.name`, `log.channel`, `event.code`, `event.provider`, `event.record_id`, `event.keywords` | `transform/snr` |
 
 Règle de rangement : une valeur **fixe pour le poste** va dans la ressource (une fois par lot) ; une valeur **propre à l'événement** va dans les attributs.
 
-### 3.2 Enveloppe OTLP et encodage Kafka `raw`
+### 3.2 Enveloppe OTLP et encodage de l'exportateur Kafka
 
-Entre l'agent et la gateway, OTLP transporte des **lots** (enveloppes) : `resourceLogs[].scopeLogs[].logRecords[]`, chaque valeur typée (`{"stringValue": …}`, `{"kvlistValue": {"values": [{"key": …, "value": …}]}}`).
+Entre l'agent et la gateway, OTLP transporte des **lots** : `resourceLogs[].scopeLogs[].logRecords[]`, chaque valeur typée.
 
-| Sortie de la gateway | Ce que reçoit Logstash |
-|---|---|
-| `kafka`, `encoding: raw` (A) | **un JSON par événement** : uniquement le `body` (les `attributes` et la `resource` sont ignorés par l'exportateur) |
-| `kafka`, `encoding: otlp_json` | une enveloppe OTLP par lot (à découper) |
-| `kafka`, `encoding: otlp_proto` (défaut) | une enveloppe OTLP binaire (illisible par `codec => json`) |
-| `otlp_http`, `encoding: json` (B) | une enveloppe OTLP par requête (à découper : Ruby) |
-
-### 3.3 Les modes de la gateway
-
-Comme `raw` ne transmet que le `body`, la gateway **range tout dans le `body`** avant l'envoi. Deux façons de le faire, au choix au lancement (`run-gateways.sh`) :
-
-| | `transform/winlogbeat` (`GW_MODE` absent) | `transform/passthrough` (`GW_MODE=passthrough`, **actif**) |
+| Encodage de l'exportateur `kafka` | Un message Kafka contient | Côté Logstash |
 |---|---|---|
-| Fichier | `gw-transform-winlogbeat.yaml` (généré par `gen-transform.py`) | `gw-transform-passthrough.yaml` |
-| Document produit | format **Winlogbeat / ECS** : `winlog.*`, `event.*`, `user.*`, `message`… | événement **OTel tel quel** : `body.structured.*`, `attributes.*`, `resource.attributes.*` |
-| Qui décide du format | la gateway | l'agent |
-| Destination | `GW_DATASET` de la gateway | `data_stream.*` de l'agent + suffixe de la gateway (`GW_DS_SUFFIX`) avant `.otel` |
-| Modèle d'index | `logs-*-*` (ECS) | `logs-*.otel-*` (OTel) |
+| **`raw`** (retenu) | **un événement** : uniquement son `body`, en JSON (attributs et ressource ignorés) | `codec => json` suffit |
+| `otlp_json` | une enveloppe OTLP (un lot) | découpage nécessaire (Ruby) |
+| `otlp_proto` (défaut) | une enveloppe OTLP binaire | illisible par `codec => json` |
 
-`transform/snr` (`gw-transform-snr.yaml`) passe **avant** dans les deux modes : il lit le `body` encore intact et ajoute ses attributs.
+### 3.3 `transform/passthrough` : pourquoi sur la gateway
 
-**Document produit par `transform/passthrough` (message Kafka réel, abrégé) :**
+Comme `raw` n'envoie que le body, la gateway **range tout l'événement OTel dans le body** juste avant Kafka : `@timestamp` (TimeCreated), `body.structured` (événement), `attributes`, `resource.attributes`, `data_stream` (de l'agent, avec le suffixe `_gw_kafka` avant `.otel`) et `labels.otel_gateway`. C'est la structure de l'exportateur Elasticsearch d'OTel en mode `otel`, attendue par le modèle d'index `logs-*.otel-*`.
+
+Sur l'agent, ce serait possible mais déconseillé : la ressource serait recopiée dans chaque événement (plus de réseau et de CPU sur chaque poste), la gateway ne pourrait plus filtrer ni router sur les attributs, et un changement de sortie imposerait de redéployer tous les postes. Le suffixe et `labels.otel_gateway` dépendent de toute façon de la gateway.
+
+Une version plus courte (une map littérale, 5 instructions au lieu de 20) a été testée le 07/12 : résultat identique pour les événements Windows, mais elle échoue pour un log sans `system_time` ou sans `data_stream` (OTTL refuse une valeur absente dans une map). La version complète, avec valeurs de secours, est gardée.
+
+**Essai sans `transform/passthrough` (04/12) :** le message ne contenait plus que l'événement Windows ; `snr`, `agent.*`, `tags`, `data_stream` perdus, `@timestamp` = heure de lecture par Logstash, et **Elasticsearch refusait 100 % des documents** (`Cannot write to a field alias [message]` dans le modèle `.otel`), rangés dans le failure store alors que Logstash comptait des succès.
+
+**Essais du 07/12 sur la gateway :**
+
+| Essai | Message Kafka | Résultat dans Elasticsearch |
+|---|---|---|
+| `otlp_json` sans `transform/passthrough` | une enveloppe OTLP = un lot (41 événements dans le message lu) | 24 documents acceptés, mais **un document par lot** (`resourceLogs` imbriqué, `@timestamp` = heure de lecture) : recherche par événement impossible |
+| `raw` sans `transform/passthrough` | l'événement Windows seul | **444 refusés** (alias `message` du modèle `.otel`), plus aucun log win11 dans la vue |
+| `raw` **avec** `transform/passthrough` (rétabli) | document complet | flux normal, 0 refus |
+
+### 3.4 Messages bruts : traitement dans Logstash
+
+Pour qu'un message **brut** (gateway en `raw` sans `transform/passthrough`) ne soit plus refusé, `pool1-gw_kafka_in` le reconnaît à l'absence de `data_stream` et :
+1. le date avec `system_time` (TimeCreated de l'événement) au lieu de l'heure de lecture (filtre `date`) ;
+2. l'envoie dans **`logs-windows.gw_kafka_raw-default`**, un data stream **sans `.otel`** : son modèle d'index standard (`logs-*-*`) accepte le champ `message`.
+
+Les messages complets portent déjà `data_stream` et ne sont pas touchés. Ce traitement sert de filet de sécurité : il rend les messages bruts indexables, mais ne peut pas rendre `snr`, `agent.*`, `tags`, `environment` ni l'heure OTel, qui ne quittent pas la gateway en `raw` sans `transform/passthrough`.
+
+**Vérifié le 07/12 :** un message brut réel republié dans Kafka a été indexé avec la bonne heure ; puis les **462 événements bruts de l'essai** (21:07 → 21:14 UTC), relus dans Kafka et republiés, ont tous été indexés (0 refus). Vue Kibana : « Windows – gateway A (Kafka) brut, sans transform/passthrough ».
+
+### 3.5 Exemples de messages Kafka (07/12)
+
+Le même vrai événement win11 (4624, enregistrement 130804), exporté de trois façons par un collecteur de test vers des topics de test (`exemple-raw-passthrough`, `exemple-raw`, `exemple-otlp-json`, visibles dans Redpanda Console). Fichiers mis en forme ; dans Kafka, un message tient sur une ligne.
+
+| Fichier | Exportateur | Taille | Contenu |
+|---|---|---|---|
+| `otel-gateway/exemples/logs-exemple-1-raw-avec-passthrough.json` | `raw` + `transform/passthrough` (**en place**) | 17 Ko | document complet |
+| `otel-gateway/exemples/logs-exemple-2-raw-sans-passthrough.json` | `raw` sans transformation | 6,5 Ko | événement Windows seul (`snr`, ressource, heure OTel, destination perdus) |
+| `otel-gateway/exemples/logs-exemple-3-otlp_json-sans-passthrough.json` | `otlp_json` sans transformation | 19 Ko | enveloppe OTLP complète, valeurs typées |
+
+**1. `raw` avec `transform/passthrough` (configuration en place) :**
 
 ```json
 {
-  "@timestamp": "2026-12-04T17:56:17.8935996Z",
-  "observed_timestamp": "2026-12-04T17:56:18Z",
-  "severity_text": "Information",
-  "body": { "structured": { "channel": "Security", "computer": "WIN11-ELK", "event_id": { "id": "4688" }, "event_data": { … }, "rendering_info": { … } } },
-  "attributes": { "snr": "WIN11-ELK\tMSWinEventLog\t1\tSecurity\t…", "event.code": "4688", "log.record.original": "<Event …>" },
-  "resource": { "attributes": { "host.name": "WIN11-ELK", "agent.name": "WIN11-ELK", "tags": "GDPR,GDPR_DP0", "environment": "PRD" } },
-  "data_stream": { "type": "logs", "dataset": "windowseventlogreceiver_gw_kafka.otel", "namespace": "default" },
-  "labels": { "otel_gateway": "otel-gateway-a" }
+  "@timestamp": "2026-12-07T20:52:46.1086309Z",
+  "attributes": {
+    "event.code": "4624",
+    "event.dataset": "windowseventlogreceiver.otel",
+    "event.keywords": "Audit Success",
+    "event.provider": "Microsoft-Windows-Security-Auditing",
+    "event.record_id": "130804",
+    "host.name": "WIN11-ELK",
+    "log.channel": "Security",
+    "log.record.original": "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Security-Auditing' Guid='{54849625-5478-4994-a5ba-3e3b0328c30d}'/><EventID>4624</EventID><Version>3</Version><Level>0</Level><Task>12544</Task><Opcode>0</Opcode><Keywords>0x8020000000000000</Keywords><TimeCreated SystemTime='2026-12-07T20:52:46.1086309Z'/><EventRecordID>130804</EventRecordID><Correlation ActivityID='{bacf5fe0-7e54-0000-7060-cfba547edd01}'/><Execution ProcessID='904' ThreadID='996'/><Channel>Security</Channel><Computer>WIN11-ELK</Computer><Security/></System><EventData><Data Name='SubjectUserSid'>S-1-5-18</Data><Data Name='SubjectUserName'>WIN11-ELK$</Data><Data Name='SubjectDomainName'>WORKGROUP</Data><Data Name='SubjectLogonId'>0x3e7</Data><Data Name='TargetUserSid'>S-1-5-21-754927779-2932696676-2775265478-1000</Data><Data Name='TargetUserName'>elk</Data><Data Name='TargetDomainName'>WIN11-ELK</Data><Data Name='TargetLogonId'>0x5b228a3</Data><Data Name='LogonType'>2</Data><Data Name='LogonProcessName'>Advapi  </Data><Data Name='AuthenticationPackageName'>MICROSOFT_AUTHENTICATION_PACKAGE_V1_0</Data><Data Name='WorkstationName'>WIN11-ELK</Data><Data Name='LogonGuid'>{00000000-0000-0000-0000-000000000000}</Data><Data Name='TransmittedServices'>-</Data><Data Name='LmPackageName'>-</Data><Data Name='KeyLength'>0</Data><Data Name='ProcessId'>0xcd0</Data><Data Name='ProcessName'>C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe</Data><Data Name='IpAddress'>-</Data><Data Name='IpPort'>-</Data><Data Name='ImpersonationLevel'>%%1833</Data><Data Name='RestrictedAdminMode'>-</Data><Data Name='RemoteCredentialGuard'>-</Data><Data Name='TargetOutboundUserName'>-</Data><Data Name='TargetOutboundDomainName'>-</Data><Data Name='VirtualAccount'>%%1843</Data><Data Name='TargetLinkedLogonId'>0x5b22873</Data><Data Name='ElevatedToken'>%%1843</Data></EventData><RenderingInfo Culture='en-US'><Message>An account was successfully logged on.&#13;&#10;&#13;&#10;Subject:&#13;&#10;&#9;Security ID:&#9;&#9;S-1-5-18&#13;&#10;&#9;Account Name:&#9;&#9;WIN11-ELK$&#13;&#10;&#9;Account Domain:&#9;&#9;WORKGROUP&#13;&#10;&#9;Logon ID:&#9;&#9;0x3E7&#13;&#10;&#13;&#10;Logon Information:&#13;&#10;&#9;Logon Type:&#9;&#9;2&#13;&#10;&#9;Restricted Admin Mode:&#9;-&#13;&#10;&#9;Remote Credential Guard:&#9;-&#13;&#10;&#9;Virtual Account:&#9;&#9;No&#13;&#10;&#9;Elevated Token:&#9;&#9;No&#13;&#10;&#13;&#10;Impersonation Level:&#9;&#9;Impersonation&#13;&#10;&#13;&#10;New Logon:&#13;&#10;&#9;Security ID:&#9;&#9;S-1-5-21-754927779-2932696676-2775265478-1000&#13;&#10;&#9;Account Name:&#9;&#9;elk&#13;&#10;&#9;Account Domain:&#9;&#9;WIN11-ELK&#13;&#10;&#9;Logon ID:&#9;&#9;0x5B228A3&#13;&#10;&#9;Linked Logon ID:&#9;&#9;0x5B22873&#13;&#10;&#9;Network Account Name:&#9;-&#13;&#10;&#9;Network Account Domain:&#9;-&#13;&#10;&#9;Logon GUID:&#9;&#9;{00000000-0000-0000-0000-000000000000}&#13;&#10;&#13;&#10;Process Information:&#13;&#10;&#9;Process ID:&#9;&#9;0xcd0&#13;&#10;&#9;Process Name:&#9;&#9;C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe&#13;&#10;&#13;&#10;Network Information:&#13;&#10;&#9;Workstation Name:&#9;WIN11-ELK&#13;&#10;&#9;Source Network Address:&#9;-&#13;&#10;&#9;Source Port:&#9;&#9;-&#13;&#10;&#13;&#10;Detailed Authentication Information:&#13;&#10;&#9;Logon Process:&#9;&#9;Advapi  &#13;&#10;&#9;Authentication Package:&#9;MICROSOFT_AUTHENTICATION_PACKAGE_V1_0&#13;&#10;&#9;Transited Services:&#9;-&#13;&#10;&#9;Package Name (NTLM only):&#9;-&#13;&#10;&#9;Key Length:&#9;&#9;0&#13;&#10;&#13;&#10;This event is generated when a logon session is created. It is generated on the computer that was accessed.&#13;&#10;&#13;&#10;The subject fields indicate the account on the local system which requested the logon. This is most commonly a service such as the Server service, or a local process such as Winlogon.exe or Services.exe.&#13;&#10;&#13;&#10;The logon type field indicates the kind of logon that occurred. The most common types are 2 (interactive) and 3 (network).&#13;&#10;&#13;&#10;The New Logon fields indicate the account for whom the new logon was created, i.e. the account that was logged on.&#13;&#10;&#13;&#10;The network fields indicate where a remote logon request originated. Workstation name is not always available and may be left blank in some cases.&#13;&#10;&#13;&#10;The impersonation level field indicates the extent to which a process in the logon session can impersonate.&#13;&#10;&#13;&#10;The authentication information fields provide detailed information about this specific logon request.&#13;&#10;&#9;- Logon GUID is a unique identifier that can be used to correlate this event with a KDC event.&#13;&#10;&#9;- Transited services indicate which intermediate services have participated in this logon request.&#13;&#10;&#9;- Package name indicates which sub-protocol was used among the NTLM protocols.&#13;&#10;&#9;- Key length indicates the length of the generated session key. This will be 0 if no session key was requested.</Message><Level>Information</Level><Task>Process Creation</Task><Opcode>Info</Opcode><Channel>Security</Channel><Provider>Microsoft Windows security auditing.</Provider><Keywords><Keyword>Audit Success</Keyword></Keywords></RenderingInfo></Event>",
+    "snr": "WIN11-ELK\tMSWinEventLog\t1\tSecurity\t130804\tN/A\t4624\tMicrosoft-Windows-Security-Auditing\tN/A\tN/A\tAudit Success\tWIN11-ELK\tN/A\t\tAn account was successfully logged on. Subject: Security ID: S-1-5-18 Account Name: WIN11-ELK$ Account Domain: WORKGROUP Logon ID: 0x3E7 Logon Information: Logon Type: 2 Restricted Admin Mode: - Remote Credential Guard: - Virtual Account: No Elevated Token: No Impersonation Level: Impersonation New Logon: Security ID: S-1-5-21-754927779-2932696676-2775265478-1000 Account Name: elk Account Domain: WIN11-ELK Logon ID: 0x5B228A3 Linked Logon ID: 0x5B22873 Network Account Name: - Network Account Domain: - Logon GUID: {00000000-0000-0000-0000-000000000000} Process Information: Process ID: 0xcd0 Process Name: C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe Network Information: Workstation Name: WIN11-ELK Source Network Address: - Source Port: - Detailed Authentication Information: Logon Process: Advapi   Authentication Package: MICROSOFT_AUTHENTICATION_PACKAGE_V1_0 Transited Services: - Package Name (NTLM only): - Key Length: 0 This event is generated when a logon session is created. It is generated on the computer that was accessed. The subject fields indicate the account on the local system which requested the logon. This is most commonly a service such as the Server service, or a local process such as Winlogon.exe or Services.exe. The logon type field indicates the kind of logon that occurred. The most common types are 2 (interactive) and 3 (network). The New Logon fields indicate the account for whom the new logon was created, i.e. the account that was logged on. The network fields indicate where a remote logon request originated. Workstation name is not always available and may be left blank in some cases. The impersonation level field indicates the extent to which a process in the logon session can impersonate. The authentication information fields provide detailed information about this specific logon request. - Logon GUID is a unique identifier that can be used to correlate this event with a KDC event. - Transited services indicate which intermediate services have participated in this logon request. - Package name indicates which sub-protocol was used among the NTLM protocols. - Key length indicates the length of the generated session key. This will be 0 if no session key was requested."
+  },
+  "body": {
+    "structured": {
+      "channel": "Security",
+      "computer": "WIN11-ELK",
+      "correlation": {
+        "activity_id": "{bacf5fe0-7e54-0000-7060-cfba547edd01}"
+      },
+      "details": {
+        "Additional Context": [
+          "This event is generated when a logon session is created. It is generated on the computer that was accessed.",
+          "The subject fields indicate the account on the local system which requested the logon. This is most commonly a service such as the Server service, or a local process such as Winlogon.exe or Services.exe.",
+          "The logon type field indicates the kind of logon that occurred. The most common types are 2 (interactive) and 3 (network).",
+          "The New Logon fields indicate the account for whom the new logon was created, i.e. the account that was logged on.",
+          "The network fields indicate where a remote logon request originated. Workstation name is not always available and may be left blank in some cases.",
+          "The impersonation level field indicates the extent to which a process in the logon session can impersonate.",
+          "The authentication information fields provide detailed information about this specific logon request.",
+          "- Logon GUID is a unique identifier that can be used to correlate this event with a KDC event.",
+          "- Transited services indicate which intermediate services have participated in this logon request.",
+          "- Package name indicates which sub-protocol was used among the NTLM protocols.",
+          "- Key length indicates the length of the generated session key. This will be 0 if no session key was requested."
+        ],
+        "Detailed Authentication Information": {
+          "Authentication Package": "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0",
+          "Key Length": "0",
+          "Logon Process": "Advapi",
+          "Package Name (NTLM only)": "-",
+          "Transited Services": "-"
+        },
+        "Impersonation Level": "Impersonation",
+        "Logon Information": {
+          "Elevated Token": "No",
+          "Logon Type": "2",
+          "Remote Credential Guard": "-",
+          "Restricted Admin Mode": "-",
+          "Virtual Account": "No"
+        },
+        "Network Information": {
+          "Source Network Address": "-",
+          "Source Port": "-",
+          "Workstation Name": "WIN11-ELK"
+        },
+        "New Logon": {
+          "Account Domain": "WIN11-ELK",
+          "Account Name": "elk",
+          "Linked Logon ID": "0x5B22873",
+          "Logon GUID": "{00000000-0000-0000-0000-000000000000}",
+          "Logon ID": "0x5B228A3",
+          "Network Account Domain": "-",
+          "Network Account Name": "-",
+          "Security ID": "S-1-5-21-754927779-2932696676-2775265478-1000"
+        },
+        "Process Information": {
+          "Process ID": "0xcd0",
+          "Process Name": "C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe"
+        },
+        "Subject": {
+          "Account Domain": "WORKGROUP",
+          "Account Name": "WIN11-ELK$",
+          "Logon ID": "0x3E7",
+          "Security ID": "S-1-5-18"
+        }
+      },
+      "event_data": {
+        "AuthenticationPackageName": "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0",
+        "ElevatedToken": "%%1843",
+        "ImpersonationLevel": "%%1833",
+        "IpAddress": "-",
+        "IpPort": "-",
+        "KeyLength": "0",
+        "LmPackageName": "-",
+        "LogonGuid": "{00000000-0000-0000-0000-000000000000}",
+        "LogonProcessName": "Advapi  ",
+        "LogonType": "2",
+        "ProcessId": "0xcd0",
+        "ProcessName": "C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe",
+        "RemoteCredentialGuard": "-",
+        "RestrictedAdminMode": "-",
+        "SubjectDomainName": "WORKGROUP",
+        "SubjectLogonId": "0x3e7",
+        "SubjectUserName": "WIN11-ELK$",
+        "SubjectUserSid": "S-1-5-18",
+        "TargetDomainName": "WIN11-ELK",
+        "TargetLinkedLogonId": "0x5b22873",
+        "TargetLogonId": "0x5b228a3",
+        "TargetOutboundDomainName": "-",
+        "TargetOutboundUserName": "-",
+        "TargetUserName": "elk",
+        "TargetUserSid": "S-1-5-21-754927779-2932696676-2775265478-1000",
+        "TransmittedServices": "-",
+        "VirtualAccount": "%%1843",
+        "WorkstationName": "WIN11-ELK"
+      },
+      "event_id": {
+        "id": "4624",
+        "qualifiers": "0"
+      },
+      "execution": {
+        "process_id": "904",
+        "thread_id": "996"
+      },
+      "keywords": "Audit Success",
+      "level": "Information",
+      "message": "An account was successfully logged on.",
+      "opcode": "Info",
+      "provider": {
+        "event_source": "",
+        "guid": "{54849625-5478-4994-a5ba-3e3b0328c30d}",
+        "name": "Microsoft-Windows-Security-Auditing"
+      },
+      "record_id": "130804",
+      "rendering_info": {
+        "channel": "Security",
+        "culture": "en-US",
+        "keywords": "Audit Success",
+        "level": "Information",
+        "message": "An account was successfully logged on.\r\n\r\nSubject:\r\n\tSecurity ID:\t\tS-1-5-18\r\n\tAccount Name:\t\tWIN11-ELK$\r\n\tAccount Domain:\t\tWORKGROUP\r\n\tLogon ID:\t\t0x3E7\r\n\r\nLogon Information:\r\n\tLogon Type:\t\t2\r\n\tRestricted Admin Mode:\t-\r\n\tRemote Credential Guard:\t-\r\n\tVirtual Account:\t\tNo\r\n\tElevated Token:\t\tNo\r\n\r\nImpersonation Level:\t\tImpersonation\r\n\r\nNew Logon:\r\n\tSecurity ID:\t\tS-1-5-21-754927779-2932696676-2775265478-1000\r\n\tAccount Name:\t\telk\r\n\tAccount Domain:\t\tWIN11-ELK\r\n\tLogon ID:\t\t0x5B228A3\r\n\tLinked Logon ID:\t\t0x5B22873\r\n\tNetwork Account Name:\t-\r\n\tNetwork Account Domain:\t-\r\n\tLogon GUID:\t\t{00000000-0000-0000-0000-000000000000}\r\n\r\nProcess Information:\r\n\tProcess ID:\t\t0xcd0\r\n\tProcess Name:\t\tC:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe\r\n\r\nNetwork Information:\r\n\tWorkstation Name:\tWIN11-ELK\r\n\tSource Network Address:\t-\r\n\tSource Port:\t\t-\r\n\r\nDetailed Authentication Information:\r\n\tLogon Process:\t\tAdvapi  \r\n\tAuthentication Package:\tMICROSOFT_AUTHENTICATION_PACKAGE_V1_0\r\n\tTransited Services:\t-\r\n\tPackage Name (NTLM only):\t-\r\n\tKey Length:\t\t0\r\n\r\nThis event is generated when a logon session is created. It is generated on the computer that was accessed.\r\n\r\nThe subject fields indicate the account on the local system which requested the logon. This is most commonly a service such as the Server service, or a local process such as Winlogon.exe or Services.exe.\r\n\r\nThe logon type field indicates the kind of logon that occurred. The most common types are 2 (interactive) and 3 (network).\r\n\r\nThe New Logon fields indicate the account for whom the new logon was created, i.e. the account that was logged on.\r\n\r\nThe network fields indicate where a remote logon request originated. Workstation name is not always available and may be left blank in some cases.\r\n\r\nThe impersonation level field indicates the extent to which a process in the logon session can impersonate.\r\n\r\nThe authentication information fields provide detailed information about this specific logon request.\r\n\t- Logon GUID is a unique identifier that can be used to correlate this event with a KDC event.\r\n\t- Transited services indicate which intermediate services have participated in this logon request.\r\n\t- Package name indicates which sub-protocol was used among the NTLM protocols.\r\n\t- Key length indicates the length of the generated session key. This will be 0 if no session key was requested.",
+        "opcode": "Info",
+        "provider": "Microsoft Windows security auditing.",
+        "task": "Process Creation"
+      },
+      "system_time": "2026-12-07T20:52:46.1086309Z",
+      "task": "Process Creation",
+      "version": "3"
+    }
+  },
+  "data_stream": {
+    "dataset": "windowseventlogreceiver_gw_kafka.otel",
+    "namespace": "default",
+    "type": "logs"
+  },
+  "labels": {
+    "otel_gateway": "otel-gateway"
+  },
+  "observed_timestamp": "2026-12-07T20:52:46Z",
+  "resource": {
+    "attributes": {
+      "agent.id": "57540d5f-35c7-4c70-8c73-9fb2f42dfe1a",
+      "agent.name": "WIN11-ELK",
+      "agent.type": "otelcol-contrib",
+      "agent.version": "0.166.0",
+      "environment": "PRD",
+      "host.name": "WIN11-ELK",
+      "tags": "GDPR,GDPR_DP0"
+    }
+  },
+  "severity_text": "Information"
 }
 ```
 
-**Essai sans `transform/passthrough` (04/12, gateway A) :** le message Kafka ne contient plus que l'événement Windows (`channel`, `event_data`, `message`… au premier niveau) ; `snr`, `agent.*`, `tags`, `data_stream` sont perdus et `@timestamp` devient l'heure de lecture par Logstash. Dans le data stream `.otel`, **Elasticsearch refuse 100 % des documents** (`Cannot write to a field alias [message]` : `message` est un alias de `body.text` dans le modèle OTel) et les range dans le failure store, alors que Logstash compte un succès. `transform/passthrough` a été rétabli le jour même.
+**2. `raw` sans `transform/passthrough` :**
+
+```json
+{
+  "channel": "Security",
+  "computer": "WIN11-ELK",
+  "correlation": {
+    "activity_id": "{bacf5fe0-7e54-0000-7060-cfba547edd01}"
+  },
+  "details": {
+    "Additional Context": [
+      "This event is generated when a logon session is created. It is generated on the computer that was accessed.",
+      "The subject fields indicate the account on the local system which requested the logon. This is most commonly a service such as the Server service, or a local process such as Winlogon.exe or Services.exe.",
+      "The logon type field indicates the kind of logon that occurred. The most common types are 2 (interactive) and 3 (network).",
+      "The New Logon fields indicate the account for whom the new logon was created, i.e. the account that was logged on.",
+      "The network fields indicate where a remote logon request originated. Workstation name is not always available and may be left blank in some cases.",
+      "The impersonation level field indicates the extent to which a process in the logon session can impersonate.",
+      "The authentication information fields provide detailed information about this specific logon request.",
+      "- Logon GUID is a unique identifier that can be used to correlate this event with a KDC event.",
+      "- Transited services indicate which intermediate services have participated in this logon request.",
+      "- Package name indicates which sub-protocol was used among the NTLM protocols.",
+      "- Key length indicates the length of the generated session key. This will be 0 if no session key was requested."
+    ],
+    "Detailed Authentication Information": {
+      "Authentication Package": "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0",
+      "Key Length": "0",
+      "Logon Process": "Advapi",
+      "Package Name (NTLM only)": "-",
+      "Transited Services": "-"
+    },
+    "Impersonation Level": "Impersonation",
+    "Logon Information": {
+      "Elevated Token": "No",
+      "Logon Type": "2",
+      "Remote Credential Guard": "-",
+      "Restricted Admin Mode": "-",
+      "Virtual Account": "No"
+    },
+    "Network Information": {
+      "Source Network Address": "-",
+      "Source Port": "-",
+      "Workstation Name": "WIN11-ELK"
+    },
+    "New Logon": {
+      "Account Domain": "WIN11-ELK",
+      "Account Name": "elk",
+      "Linked Logon ID": "0x5B22873",
+      "Logon GUID": "{00000000-0000-0000-0000-000000000000}",
+      "Logon ID": "0x5B228A3",
+      "Network Account Domain": "-",
+      "Network Account Name": "-",
+      "Security ID": "S-1-5-21-754927779-2932696676-2775265478-1000"
+    },
+    "Process Information": {
+      "Process ID": "0xcd0",
+      "Process Name": "C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe"
+    },
+    "Subject": {
+      "Account Domain": "WORKGROUP",
+      "Account Name": "WIN11-ELK$",
+      "Logon ID": "0x3E7",
+      "Security ID": "S-1-5-18"
+    }
+  },
+  "event_data": {
+    "AuthenticationPackageName": "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0",
+    "ElevatedToken": "%%1843",
+    "ImpersonationLevel": "%%1833",
+    "IpAddress": "-",
+    "IpPort": "-",
+    "KeyLength": "0",
+    "LmPackageName": "-",
+    "LogonGuid": "{00000000-0000-0000-0000-000000000000}",
+    "LogonProcessName": "Advapi  ",
+    "LogonType": "2",
+    "ProcessId": "0xcd0",
+    "ProcessName": "C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe",
+    "RemoteCredentialGuard": "-",
+    "RestrictedAdminMode": "-",
+    "SubjectDomainName": "WORKGROUP",
+    "SubjectLogonId": "0x3e7",
+    "SubjectUserName": "WIN11-ELK$",
+    "SubjectUserSid": "S-1-5-18",
+    "TargetDomainName": "WIN11-ELK",
+    "TargetLinkedLogonId": "0x5b22873",
+    "TargetLogonId": "0x5b228a3",
+    "TargetOutboundDomainName": "-",
+    "TargetOutboundUserName": "-",
+    "TargetUserName": "elk",
+    "TargetUserSid": "S-1-5-21-754927779-2932696676-2775265478-1000",
+    "TransmittedServices": "-",
+    "VirtualAccount": "%%1843",
+    "WorkstationName": "WIN11-ELK"
+  },
+  "event_id": {
+    "id": "4624",
+    "qualifiers": "0"
+  },
+  "execution": {
+    "process_id": "904",
+    "thread_id": "996"
+  },
+  "keywords": "Audit Success",
+  "level": "Information",
+  "message": "An account was successfully logged on.",
+  "opcode": "Info",
+  "provider": {
+    "event_source": "",
+    "guid": "{54849625-5478-4994-a5ba-3e3b0328c30d}",
+    "name": "Microsoft-Windows-Security-Auditing"
+  },
+  "record_id": "130804",
+  "rendering_info": {
+    "channel": "Security",
+    "culture": "en-US",
+    "keywords": "Audit Success",
+    "level": "Information",
+    "message": "An account was successfully logged on.\r\n\r\nSubject:\r\n\tSecurity ID:\t\tS-1-5-18\r\n\tAccount Name:\t\tWIN11-ELK$\r\n\tAccount Domain:\t\tWORKGROUP\r\n\tLogon ID:\t\t0x3E7\r\n\r\nLogon Information:\r\n\tLogon Type:\t\t2\r\n\tRestricted Admin Mode:\t-\r\n\tRemote Credential Guard:\t-\r\n\tVirtual Account:\t\tNo\r\n\tElevated Token:\t\tNo\r\n\r\nImpersonation Level:\t\tImpersonation\r\n\r\nNew Logon:\r\n\tSecurity ID:\t\tS-1-5-21-754927779-2932696676-2775265478-1000\r\n\tAccount Name:\t\telk\r\n\tAccount Domain:\t\tWIN11-ELK\r\n\tLogon ID:\t\t0x5B228A3\r\n\tLinked Logon ID:\t\t0x5B22873\r\n\tNetwork Account Name:\t-\r\n\tNetwork Account Domain:\t-\r\n\tLogon GUID:\t\t{00000000-0000-0000-0000-000000000000}\r\n\r\nProcess Information:\r\n\tProcess ID:\t\t0xcd0\r\n\tProcess Name:\t\tC:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe\r\n\r\nNetwork Information:\r\n\tWorkstation Name:\tWIN11-ELK\r\n\tSource Network Address:\t-\r\n\tSource Port:\t\t-\r\n\r\nDetailed Authentication Information:\r\n\tLogon Process:\t\tAdvapi  \r\n\tAuthentication Package:\tMICROSOFT_AUTHENTICATION_PACKAGE_V1_0\r\n\tTransited Services:\t-\r\n\tPackage Name (NTLM only):\t-\r\n\tKey Length:\t\t0\r\n\r\nThis event is generated when a logon session is created. It is generated on the computer that was accessed.\r\n\r\nThe subject fields indicate the account on the local system which requested the logon. This is most commonly a service such as the Server service, or a local process such as Winlogon.exe or Services.exe.\r\n\r\nThe logon type field indicates the kind of logon that occurred. The most common types are 2 (interactive) and 3 (network).\r\n\r\nThe New Logon fields indicate the account for whom the new logon was created, i.e. the account that was logged on.\r\n\r\nThe network fields indicate where a remote logon request originated. Workstation name is not always available and may be left blank in some cases.\r\n\r\nThe impersonation level field indicates the extent to which a process in the logon session can impersonate.\r\n\r\nThe authentication information fields provide detailed information about this specific logon request.\r\n\t- Logon GUID is a unique identifier that can be used to correlate this event with a KDC event.\r\n\t- Transited services indicate which intermediate services have participated in this logon request.\r\n\t- Package name indicates which sub-protocol was used among the NTLM protocols.\r\n\t- Key length indicates the length of the generated session key. This will be 0 if no session key was requested.",
+    "opcode": "Info",
+    "provider": "Microsoft Windows security auditing.",
+    "task": "Process Creation"
+  },
+  "system_time": "2026-12-07T20:52:46.1086309Z",
+  "task": "Process Creation",
+  "version": "3"
+}
+```
+
+**3. `otlp_json` sans `transform/passthrough` :**
+
+```json
+{
+  "resourceLogs": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "agent.id",
+            "value": {
+              "stringValue": "57540d5f-35c7-4c70-8c73-9fb2f42dfe1a"
+            }
+          },
+          {
+            "key": "agent.name",
+            "value": {
+              "stringValue": "WIN11-ELK"
+            }
+          },
+          {
+            "key": "agent.type",
+            "value": {
+              "stringValue": "otelcol-contrib"
+            }
+          },
+          {
+            "key": "agent.version",
+            "value": {
+              "stringValue": "0.166.0"
+            }
+          },
+          {
+            "key": "environment",
+            "value": {
+              "stringValue": "PRD"
+            }
+          },
+          {
+            "key": "host.name",
+            "value": {
+              "stringValue": "WIN11-ELK"
+            }
+          },
+          {
+            "key": "tags",
+            "value": {
+              "stringValue": "GDPR,GDPR_DP0"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {},
+          "logRecords": [
+            {
+              "timeUnixNano": "1796676766108630016",
+              "observedTimeUnixNano": "1796676766108630016",
+              "severityNumber": 9,
+              "severityText": "Information",
+              "body": {
+                "kvlistValue": {
+                  "values": [
+                    {
+                      "key": "channel",
+                      "value": {
+                        "stringValue": "Security"
+                      }
+                    },
+                    {
+                      "key": "computer",
+                      "value": {
+                        "stringValue": "WIN11-ELK"
+                      }
+                    },
+                    {
+                      "key": "correlation",
+                      "value": {
+                        "kvlistValue": {
+                          "values": [
+                            {
+                              "key": "activity_id",
+                              "value": {
+                                "stringValue": "{bacf5fe0-7e54-0000-7060-cfba547edd01}"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "key": "details",
+                      "value": {
+                        "kvlistValue": {
+                          "values": [
+                            {
+                              "key": "Additional Context",
+                              "value": {
+                                "arrayValue": {
+                                  "values": [
+                                    {
+                                      "stringValue": "This event is generated when a logon session is created. It is generated on the computer that was accessed."
+                                    },
+                                    {
+                                      "stringValue": "The subject fields indicate the account on the local system which requested the logon. This is most commonly a service such as the Server service, or a local process such as Winlogon.exe or Services.exe."
+                                    },
+                                    {
+                                      "stringValue": "The logon type field indicates the kind of logon that occurred. The most common types are 2 (interactive) and 3 (network)."
+                                    },
+                                    {
+                                      "stringValue": "The New Logon fields indicate the account for whom the new logon was created, i.e. the account that was logged on."
+                                    },
+                                    {
+                                      "stringValue": "The network fields indicate where a remote logon request originated. Workstation name is not always available and may be left blank in some cases."
+                                    },
+                                    {
+                                      "stringValue": "The impersonation level field indicates the extent to which a process in the logon session can impersonate."
+                                    },
+                                    {
+                                      "stringValue": "The authentication information fields provide detailed information about this specific logon request."
+                                    },
+                                    {
+                                      "stringValue": "- Logon GUID is a unique identifier that can be used to correlate this event with a KDC event."
+                                    },
+                                    {
+                                      "stringValue": "- Transited services indicate which intermediate services have participated in this logon request."
+                                    },
+                                    {
+                                      "stringValue": "- Package name indicates which sub-protocol was used among the NTLM protocols."
+                                    },
+                                    {
+                                      "stringValue": "- Key length indicates the length of the generated session key. This will be 0 if no session key was requested."
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "Detailed Authentication Information",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "Authentication Package",
+                                      "value": {
+                                        "stringValue": "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0"
+                                      }
+                                    },
+                                    {
+                                      "key": "Key Length",
+                                      "value": {
+                                        "stringValue": "0"
+                                      }
+                                    },
+                                    {
+                                      "key": "Logon Process",
+                                      "value": {
+                                        "stringValue": "Advapi"
+                                      }
+                                    },
+                                    {
+                                      "key": "Package Name (NTLM only)",
+                                      "value": {
+                                        "stringValue": "-"
+                                      }
+                                    },
+                                    {
+                                      "key": "Transited Services",
+                                      "value": {
+                                        "stringValue": "-"
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "Impersonation Level",
+                              "value": {
+                                "stringValue": "Impersonation"
+                              }
+                            },
+                            {
+                              "key": "Logon Information",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "Elevated Token",
+                                      "value": {
+                                        "stringValue": "No"
+                                      }
+                                    },
+                                    {
+                                      "key": "Logon Type",
+                                      "value": {
+                                        "stringValue": "2"
+                                      }
+                                    },
+                                    {
+                                      "key": "Remote Credential Guard",
+                                      "value": {
+                                        "stringValue": "-"
+                                      }
+                                    },
+                                    {
+                                      "key": "Restricted Admin Mode",
+                                      "value": {
+                                        "stringValue": "-"
+                                      }
+                                    },
+                                    {
+                                      "key": "Virtual Account",
+                                      "value": {
+                                        "stringValue": "No"
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "Network Information",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "Source Network Address",
+                                      "value": {
+                                        "stringValue": "-"
+                                      }
+                                    },
+                                    {
+                                      "key": "Source Port",
+                                      "value": {
+                                        "stringValue": "-"
+                                      }
+                                    },
+                                    {
+                                      "key": "Workstation Name",
+                                      "value": {
+                                        "stringValue": "WIN11-ELK"
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "New Logon",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "Account Domain",
+                                      "value": {
+                                        "stringValue": "WIN11-ELK"
+                                      }
+                                    },
+                                    {
+                                      "key": "Account Name",
+                                      "value": {
+                                        "stringValue": "elk"
+                                      }
+                                    },
+                                    {
+                                      "key": "Linked Logon ID",
+                                      "value": {
+                                        "stringValue": "0x5B22873"
+                                      }
+                                    },
+                                    {
+                                      "key": "Logon GUID",
+                                      "value": {
+                                        "stringValue": "{00000000-0000-0000-0000-000000000000}"
+                                      }
+                                    },
+                                    {
+                                      "key": "Logon ID",
+                                      "value": {
+                                        "stringValue": "0x5B228A3"
+                                      }
+                                    },
+                                    {
+                                      "key": "Network Account Domain",
+                                      "value": {
+                                        "stringValue": "-"
+                                      }
+                                    },
+                                    {
+                                      "key": "Network Account Name",
+                                      "value": {
+                                        "stringValue": "-"
+                                      }
+                                    },
+                                    {
+                                      "key": "Security ID",
+                                      "value": {
+                                        "stringValue": "S-1-5-21-754927779-2932696676-2775265478-1000"
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "Process Information",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "Process ID",
+                                      "value": {
+                                        "stringValue": "0xcd0"
+                                      }
+                                    },
+                                    {
+                                      "key": "Process Name",
+                                      "value": {
+                                        "stringValue": "C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe"
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "key": "Subject",
+                              "value": {
+                                "kvlistValue": {
+                                  "values": [
+                                    {
+                                      "key": "Account Domain",
+                                      "value": {
+                                        "stringValue": "WORKGROUP"
+                                      }
+                                    },
+                                    {
+                                      "key": "Account Name",
+                                      "value": {
+                                        "stringValue": "WIN11-ELK$"
+                                      }
+                                    },
+                                    {
+                                      "key": "Logon ID",
+                                      "value": {
+                                        "stringValue": "0x3E7"
+                                      }
+                                    },
+                                    {
+                                      "key": "Security ID",
+                                      "value": {
+                                        "stringValue": "S-1-5-18"
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "key": "event_data",
+                      "value": {
+                        "kvlistValue": {
+                          "values": [
+                            {
+                              "key": "AuthenticationPackageName",
+                              "value": {
+                                "stringValue": "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0"
+                              }
+                            },
+                            {
+                              "key": "ElevatedToken",
+                              "value": {
+                                "stringValue": "%%1843"
+                              }
+                            },
+                            {
+                              "key": "ImpersonationLevel",
+                              "value": {
+                                "stringValue": "%%1833"
+                              }
+                            },
+                            {
+                              "key": "IpAddress",
+                              "value": {
+                                "stringValue": "-"
+                              }
+                            },
+                            {
+                              "key": "IpPort",
+                              "value": {
+                                "stringValue": "-"
+                              }
+                            },
+                            {
+                              "key": "KeyLength",
+                              "value": {
+                                "stringValue": "0"
+                              }
+                            },
+                            {
+                              "key": "LmPackageName",
+                              "value": {
+                                "stringValue": "-"
+                              }
+                            },
+                            {
+                              "key": "LogonGuid",
+                              "value": {
+                                "stringValue": "{00000000-0000-0000-0000-000000000000}"
+                              }
+                            },
+                            {
+                              "key": "LogonProcessName",
+                              "value": {
+                                "stringValue": "Advapi  "
+                              }
+                            },
+                            {
+                              "key": "LogonType",
+                              "value": {
+                                "stringValue": "2"
+                              }
+                            },
+                            {
+                              "key": "ProcessId",
+                              "value": {
+                                "stringValue": "0xcd0"
+                              }
+                            },
+                            {
+                              "key": "ProcessName",
+                              "value": {
+                                "stringValue": "C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe"
+                              }
+                            },
+                            {
+                              "key": "RemoteCredentialGuard",
+                              "value": {
+                                "stringValue": "-"
+                              }
+                            },
+                            {
+                              "key": "RestrictedAdminMode",
+                              "value": {
+                                "stringValue": "-"
+                              }
+                            },
+                            {
+                              "key": "SubjectDomainName",
+                              "value": {
+                                "stringValue": "WORKGROUP"
+                              }
+                            },
+                            {
+                              "key": "SubjectLogonId",
+                              "value": {
+                                "stringValue": "0x3e7"
+                              }
+                            },
+                            {
+                              "key": "SubjectUserName",
+                              "value": {
+                                "stringValue": "WIN11-ELK$"
+                              }
+                            },
+                            {
+                              "key": "SubjectUserSid",
+                              "value": {
+                                "stringValue": "S-1-5-18"
+                              }
+                            },
+                            {
+                              "key": "TargetDomainName",
+                              "value": {
+                                "stringValue": "WIN11-ELK"
+                              }
+                            },
+                            {
+                              "key": "TargetLinkedLogonId",
+                              "value": {
+                                "stringValue": "0x5b22873"
+                              }
+                            },
+                            {
+                              "key": "TargetLogonId",
+                              "value": {
+                                "stringValue": "0x5b228a3"
+                              }
+                            },
+                            {
+                              "key": "TargetOutboundDomainName",
+                              "value": {
+                                "stringValue": "-"
+                              }
+                            },
+                            {
+                              "key": "TargetOutboundUserName",
+                              "value": {
+                                "stringValue": "-"
+                              }
+                            },
+                            {
+                              "key": "TargetUserName",
+                              "value": {
+                                "stringValue": "elk"
+                              }
+                            },
+                            {
+                              "key": "TargetUserSid",
+                              "value": {
+                                "stringValue": "S-1-5-21-754927779-2932696676-2775265478-1000"
+                              }
+                            },
+                            {
+                              "key": "TransmittedServices",
+                              "value": {
+                                "stringValue": "-"
+                              }
+                            },
+                            {
+                              "key": "VirtualAccount",
+                              "value": {
+                                "stringValue": "%%1843"
+                              }
+                            },
+                            {
+                              "key": "WorkstationName",
+                              "value": {
+                                "stringValue": "WIN11-ELK"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "key": "event_id",
+                      "value": {
+                        "kvlistValue": {
+                          "values": [
+                            {
+                              "key": "id",
+                              "value": {
+                                "stringValue": "4624"
+                              }
+                            },
+                            {
+                              "key": "qualifiers",
+                              "value": {
+                                "stringValue": "0"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "key": "execution",
+                      "value": {
+                        "kvlistValue": {
+                          "values": [
+                            {
+                              "key": "process_id",
+                              "value": {
+                                "stringValue": "904"
+                              }
+                            },
+                            {
+                              "key": "thread_id",
+                              "value": {
+                                "stringValue": "996"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "key": "keywords",
+                      "value": {
+                        "stringValue": "Audit Success"
+                      }
+                    },
+                    {
+                      "key": "level",
+                      "value": {
+                        "stringValue": "Information"
+                      }
+                    },
+                    {
+                      "key": "message",
+                      "value": {
+                        "stringValue": "An account was successfully logged on."
+                      }
+                    },
+                    {
+                      "key": "opcode",
+                      "value": {
+                        "stringValue": "Info"
+                      }
+                    },
+                    {
+                      "key": "provider",
+                      "value": {
+                        "kvlistValue": {
+                          "values": [
+                            {
+                              "key": "event_source",
+                              "value": {
+                                "stringValue": ""
+                              }
+                            },
+                            {
+                              "key": "guid",
+                              "value": {
+                                "stringValue": "{54849625-5478-4994-a5ba-3e3b0328c30d}"
+                              }
+                            },
+                            {
+                              "key": "name",
+                              "value": {
+                                "stringValue": "Microsoft-Windows-Security-Auditing"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "key": "record_id",
+                      "value": {
+                        "stringValue": "130804"
+                      }
+                    },
+                    {
+                      "key": "rendering_info",
+                      "value": {
+                        "kvlistValue": {
+                          "values": [
+                            {
+                              "key": "channel",
+                              "value": {
+                                "stringValue": "Security"
+                              }
+                            },
+                            {
+                              "key": "culture",
+                              "value": {
+                                "stringValue": "en-US"
+                              }
+                            },
+                            {
+                              "key": "keywords",
+                              "value": {
+                                "stringValue": "Audit Success"
+                              }
+                            },
+                            {
+                              "key": "level",
+                              "value": {
+                                "stringValue": "Information"
+                              }
+                            },
+                            {
+                              "key": "message",
+                              "value": {
+                                "stringValue": "An account was successfully logged on.\r\n\r\nSubject:\r\n\tSecurity ID:\t\tS-1-5-18\r\n\tAccount Name:\t\tWIN11-ELK$\r\n\tAccount Domain:\t\tWORKGROUP\r\n\tLogon ID:\t\t0x3E7\r\n\r\nLogon Information:\r\n\tLogon Type:\t\t2\r\n\tRestricted Admin Mode:\t-\r\n\tRemote Credential Guard:\t-\r\n\tVirtual Account:\t\tNo\r\n\tElevated Token:\t\tNo\r\n\r\nImpersonation Level:\t\tImpersonation\r\n\r\nNew Logon:\r\n\tSecurity ID:\t\tS-1-5-21-754927779-2932696676-2775265478-1000\r\n\tAccount Name:\t\telk\r\n\tAccount Domain:\t\tWIN11-ELK\r\n\tLogon ID:\t\t0x5B228A3\r\n\tLinked Logon ID:\t\t0x5B22873\r\n\tNetwork Account Name:\t-\r\n\tNetwork Account Domain:\t-\r\n\tLogon GUID:\t\t{00000000-0000-0000-0000-000000000000}\r\n\r\nProcess Information:\r\n\tProcess ID:\t\t0xcd0\r\n\tProcess Name:\t\tC:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe\r\n\r\nNetwork Information:\r\n\tWorkstation Name:\tWIN11-ELK\r\n\tSource Network Address:\t-\r\n\tSource Port:\t\t-\r\n\r\nDetailed Authentication Information:\r\n\tLogon Process:\t\tAdvapi  \r\n\tAuthentication Package:\tMICROSOFT_AUTHENTICATION_PACKAGE_V1_0\r\n\tTransited Services:\t-\r\n\tPackage Name (NTLM only):\t-\r\n\tKey Length:\t\t0\r\n\r\nThis event is generated when a logon session is created. It is generated on the computer that was accessed.\r\n\r\nThe subject fields indicate the account on the local system which requested the logon. This is most commonly a service such as the Server service, or a local process such as Winlogon.exe or Services.exe.\r\n\r\nThe logon type field indicates the kind of logon that occurred. The most common types are 2 (interactive) and 3 (network).\r\n\r\nThe New Logon fields indicate the account for whom the new logon was created, i.e. the account that was logged on.\r\n\r\nThe network fields indicate where a remote logon request originated. Workstation name is not always available and may be left blank in some cases.\r\n\r\nThe impersonation level field indicates the extent to which a process in the logon session can impersonate.\r\n\r\nThe authentication information fields provide detailed information about this specific logon request.\r\n\t- Logon GUID is a unique identifier that can be used to correlate this event with a KDC event.\r\n\t- Transited services indicate which intermediate services have participated in this logon request.\r\n\t- Package name indicates which sub-protocol was used among the NTLM protocols.\r\n\t- Key length indicates the length of the generated session key. This will be 0 if no session key was requested."
+                              }
+                            },
+                            {
+                              "key": "opcode",
+                              "value": {
+                                "stringValue": "Info"
+                              }
+                            },
+                            {
+                              "key": "provider",
+                              "value": {
+                                "stringValue": "Microsoft Windows security auditing."
+                              }
+                            },
+                            {
+                              "key": "task",
+                              "value": {
+                                "stringValue": "Process Creation"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "key": "system_time",
+                      "value": {
+                        "stringValue": "2026-12-07T20:52:46.1086309Z"
+                      }
+                    },
+                    {
+                      "key": "task",
+                      "value": {
+                        "stringValue": "Process Creation"
+                      }
+                    },
+                    {
+                      "key": "version",
+                      "value": {
+                        "stringValue": "3"
+                      }
+                    }
+                  ]
+                }
+              },
+              "attributes": [
+                {
+                  "key": "event.code",
+                  "value": {
+                    "stringValue": "4624"
+                  }
+                },
+                {
+                  "key": "event.dataset",
+                  "value": {
+                    "stringValue": "windowseventlogreceiver.otel"
+                  }
+                },
+                {
+                  "key": "event.keywords",
+                  "value": {
+                    "stringValue": "Audit Success"
+                  }
+                },
+                {
+                  "key": "event.provider",
+                  "value": {
+                    "stringValue": "Microsoft-Windows-Security-Auditing"
+                  }
+                },
+                {
+                  "key": "event.record_id",
+                  "value": {
+                    "stringValue": "130804"
+                  }
+                },
+                {
+                  "key": "host.name",
+                  "value": {
+                    "stringValue": "WIN11-ELK"
+                  }
+                },
+                {
+                  "key": "log.channel",
+                  "value": {
+                    "stringValue": "Security"
+                  }
+                },
+                {
+                  "key": "log.record.original",
+                  "value": {
+                    "stringValue": "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Security-Auditing' Guid='{54849625-5478-4994-a5ba-3e3b0328c30d}'/><EventID>4624</EventID><Version>3</Version><Level>0</Level><Task>12544</Task><Opcode>0</Opcode><Keywords>0x8020000000000000</Keywords><TimeCreated SystemTime='2026-12-07T20:52:46.1086309Z'/><EventRecordID>130804</EventRecordID><Correlation ActivityID='{bacf5fe0-7e54-0000-7060-cfba547edd01}'/><Execution ProcessID='904' ThreadID='996'/><Channel>Security</Channel><Computer>WIN11-ELK</Computer><Security/></System><EventData><Data Name='SubjectUserSid'>S-1-5-18</Data><Data Name='SubjectUserName'>WIN11-ELK$</Data><Data Name='SubjectDomainName'>WORKGROUP</Data><Data Name='SubjectLogonId'>0x3e7</Data><Data Name='TargetUserSid'>S-1-5-21-754927779-2932696676-2775265478-1000</Data><Data Name='TargetUserName'>elk</Data><Data Name='TargetDomainName'>WIN11-ELK</Data><Data Name='TargetLogonId'>0x5b228a3</Data><Data Name='LogonType'>2</Data><Data Name='LogonProcessName'>Advapi  </Data><Data Name='AuthenticationPackageName'>MICROSOFT_AUTHENTICATION_PACKAGE_V1_0</Data><Data Name='WorkstationName'>WIN11-ELK</Data><Data Name='LogonGuid'>{00000000-0000-0000-0000-000000000000}</Data><Data Name='TransmittedServices'>-</Data><Data Name='LmPackageName'>-</Data><Data Name='KeyLength'>0</Data><Data Name='ProcessId'>0xcd0</Data><Data Name='ProcessName'>C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe</Data><Data Name='IpAddress'>-</Data><Data Name='IpPort'>-</Data><Data Name='ImpersonationLevel'>%%1833</Data><Data Name='RestrictedAdminMode'>-</Data><Data Name='RemoteCredentialGuard'>-</Data><Data Name='TargetOutboundUserName'>-</Data><Data Name='TargetOutboundDomainName'>-</Data><Data Name='VirtualAccount'>%%1843</Data><Data Name='TargetLinkedLogonId'>0x5b22873</Data><Data Name='ElevatedToken'>%%1843</Data></EventData><RenderingInfo Culture='en-US'><Message>An account was successfully logged on.&#13;&#10;&#13;&#10;Subject:&#13;&#10;&#9;Security ID:&#9;&#9;S-1-5-18&#13;&#10;&#9;Account Name:&#9;&#9;WIN11-ELK$&#13;&#10;&#9;Account Domain:&#9;&#9;WORKGROUP&#13;&#10;&#9;Logon ID:&#9;&#9;0x3E7&#13;&#10;&#13;&#10;Logon Information:&#13;&#10;&#9;Logon Type:&#9;&#9;2&#13;&#10;&#9;Restricted Admin Mode:&#9;-&#13;&#10;&#9;Remote Credential Guard:&#9;-&#13;&#10;&#9;Virtual Account:&#9;&#9;No&#13;&#10;&#9;Elevated Token:&#9;&#9;No&#13;&#10;&#13;&#10;Impersonation Level:&#9;&#9;Impersonation&#13;&#10;&#13;&#10;New Logon:&#13;&#10;&#9;Security ID:&#9;&#9;S-1-5-21-754927779-2932696676-2775265478-1000&#13;&#10;&#9;Account Name:&#9;&#9;elk&#13;&#10;&#9;Account Domain:&#9;&#9;WIN11-ELK&#13;&#10;&#9;Logon ID:&#9;&#9;0x5B228A3&#13;&#10;&#9;Linked Logon ID:&#9;&#9;0x5B22873&#13;&#10;&#9;Network Account Name:&#9;-&#13;&#10;&#9;Network Account Domain:&#9;-&#13;&#10;&#9;Logon GUID:&#9;&#9;{00000000-0000-0000-0000-000000000000}&#13;&#10;&#13;&#10;Process Information:&#13;&#10;&#9;Process ID:&#9;&#9;0xcd0&#13;&#10;&#9;Process Name:&#9;&#9;C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe&#13;&#10;&#13;&#10;Network Information:&#13;&#10;&#9;Workstation Name:&#9;WIN11-ELK&#13;&#10;&#9;Source Network Address:&#9;-&#13;&#10;&#9;Source Port:&#9;&#9;-&#13;&#10;&#13;&#10;Detailed Authentication Information:&#13;&#10;&#9;Logon Process:&#9;&#9;Advapi  &#13;&#10;&#9;Authentication Package:&#9;MICROSOFT_AUTHENTICATION_PACKAGE_V1_0&#13;&#10;&#9;Transited Services:&#9;-&#13;&#10;&#9;Package Name (NTLM only):&#9;-&#13;&#10;&#9;Key Length:&#9;&#9;0&#13;&#10;&#13;&#10;This event is generated when a logon session is created. It is generated on the computer that was accessed.&#13;&#10;&#13;&#10;The subject fields indicate the account on the local system which requested the logon. This is most commonly a service such as the Server service, or a local process such as Winlogon.exe or Services.exe.&#13;&#10;&#13;&#10;The logon type field indicates the kind of logon that occurred. The most common types are 2 (interactive) and 3 (network).&#13;&#10;&#13;&#10;The New Logon fields indicate the account for whom the new logon was created, i.e. the account that was logged on.&#13;&#10;&#13;&#10;The network fields indicate where a remote logon request originated. Workstation name is not always available and may be left blank in some cases.&#13;&#10;&#13;&#10;The impersonation level field indicates the extent to which a process in the logon session can impersonate.&#13;&#10;&#13;&#10;The authentication information fields provide detailed information about this specific logon request.&#13;&#10;&#9;- Logon GUID is a unique identifier that can be used to correlate this event with a KDC event.&#13;&#10;&#9;- Transited services indicate which intermediate services have participated in this logon request.&#13;&#10;&#9;- Package name indicates which sub-protocol was used among the NTLM protocols.&#13;&#10;&#9;- Key length indicates the length of the generated session key. This will be 0 if no session key was requested.</Message><Level>Information</Level><Task>Process Creation</Task><Opcode>Info</Opcode><Channel>Security</Channel><Provider>Microsoft Windows security auditing.</Provider><Keywords><Keyword>Audit Success</Keyword></Keywords></RenderingInfo></Event>"
+                  }
+                },
+                {
+                  "key": "snr",
+                  "value": {
+                    "stringValue": "WIN11-ELK\tMSWinEventLog\t1\tSecurity\t130804\tN/A\t4624\tMicrosoft-Windows-Security-Auditing\tN/A\tN/A\tAudit Success\tWIN11-ELK\tN/A\t\tAn account was successfully logged on. Subject: Security ID: S-1-5-18 Account Name: WIN11-ELK$ Account Domain: WORKGROUP Logon ID: 0x3E7 Logon Information: Logon Type: 2 Restricted Admin Mode: - Remote Credential Guard: - Virtual Account: No Elevated Token: No Impersonation Level: Impersonation New Logon: Security ID: S-1-5-21-754927779-2932696676-2775265478-1000 Account Name: elk Account Domain: WIN11-ELK Logon ID: 0x5B228A3 Linked Logon ID: 0x5B22873 Network Account Name: - Network Account Domain: - Logon GUID: {00000000-0000-0000-0000-000000000000} Process Information: Process ID: 0xcd0 Process Name: C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe Network Information: Workstation Name: WIN11-ELK Source Network Address: - Source Port: - Detailed Authentication Information: Logon Process: Advapi   Authentication Package: MICROSOFT_AUTHENTICATION_PACKAGE_V1_0 Transited Services: - Package Name (NTLM only): - Key Length: 0 This event is generated when a logon session is created. It is generated on the computer that was accessed. The subject fields indicate the account on the local system which requested the logon. This is most commonly a service such as the Server service, or a local process such as Winlogon.exe or Services.exe. The logon type field indicates the kind of logon that occurred. The most common types are 2 (interactive) and 3 (network). The New Logon fields indicate the account for whom the new logon was created, i.e. the account that was logged on. The network fields indicate where a remote logon request originated. Workstation name is not always available and may be left blank in some cases. The impersonation level field indicates the extent to which a process in the logon session can impersonate. The authentication information fields provide detailed information about this specific logon request. - Logon GUID is a unique identifier that can be used to correlate this event with a KDC event. - Transited services indicate which intermediate services have participated in this logon request. - Package name indicates which sub-protocol was used among the NTLM protocols. - Key length indicates the length of the generated session key. This will be 0 if no session key was requested."
+                  }
+                },
+                {
+                  "key": "data_stream.type",
+                  "value": {
+                    "stringValue": "logs"
+                  }
+                },
+                {
+                  "key": "data_stream.dataset",
+                  "value": {
+                    "stringValue": "windowseventlogreceiver.otel"
+                  }
+                },
+                {
+                  "key": "data_stream.namespace",
+                  "value": {
+                    "stringValue": "default"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
 
 ---
 
 ## 4. Composants et emplacements
 
-| Composant | Emplacement | Version / détail |
+| Composant | Emplacement | Détail |
 |---|---|---|
 | Agent | VM `win11-elk`, `C:\otelcol-contrib\` (`otelcol-contrib.exe`, `agent-gw.yaml` = copie de `windows/configotel-win-modif.yml`, `gw.token`, `ca.crt`, `storage-gw\`, `agent-gw.log`) | Contrib 0.166.0, tâche `otelcol-contrib-gw` (SYSTEM, au démarrage) |
-| Gateways | machine OrbStack `otel-gateway`, binaire `/opt/otelcol-gw/bin/otelcol-contrib`, configurations et environnements dans `/etc/otelcol-gw/` | Contrib 0.166.0 linux arm64, unités systemd **transitoires** `otelcol-gw-a` et `otelcol-gw-b` |
-| Certificat des gateways | `/etc/otelcol-gw/certs/otel-gateway.{crt,key}` | signé par la CA du lab, DNS `otel-gateway.orb.local`, `otel-gateway`, IP 192.168.139.138, 365 jours |
-| Kafka | conteneur Docker `kafka-lab` (`kafka-lab.orb.local:9092`) | apache/kafka:3.9.1, un seul nœud KRaft, PLAINTEXT |
-| Logstash | `logstash-1`, `logstash-2` (pool1, gestion centralisée Kibana) | pipelines `pool1-gw_kafka_in`, `pool1-gw_http_in` |
-| Sources dans le dépôt | `otel-gateway/`, `logstash/pipelines/pool1-gw_*`, `windows/contrib-gw-setup-admin.ps1`, `windows/proc-sampler.ps1` | — |
+| Gateway | machine OrbStack `otel-gateway` : binaire `/opt/otelcol-gw/bin/otelcol-contrib`, `/etc/otelcol-gw/gateway.yaml` et `gateway.env` (mode 600) | Contrib 0.166.0 linux arm64, unité systemd **transitoire** `otelcol-gateway` |
+| Certificat de la gateway | `/etc/otelcol-gw/certs/otel-gateway.{crt,key}` | CA du lab, DNS `otel-gateway.orb.local`, IP 192.168.139.138 |
+| Kafka | conteneur Docker `kafka-lab` (`kafka-lab.orb.local:9092`) | apache/kafka:3.9.1, un nœud KRaft, PLAINTEXT, topic `windows-eventlog` (6 partitions, 24 h) |
+| Redpanda Console | conteneur Docker `redpanda-console`, http://localhost:8080 | redpandadata/console:v2.8.5 |
+| Logstash | `logstash-1`, `logstash-2` (pool1, gestion centralisée) | pipeline `pool1-gw_kafka_in` |
 
 **Ports :**
 
 | Port | Où | Usage |
 |---|---|---|
-| 4317 / 4318 | otel-gateway | gw-a, OTLP gRPC / HTTP (TLS + jeton) |
-| 5317 / 5318 | otel-gateway | gw-b, OTLP gRPC / HTTP (TLS + jeton) |
-| 8888 / 8889 | otel-gateway | métriques Prometheus de gw-a / gw-b |
-| 13133 / 13134 | otel-gateway | `health_check` de gw-a / gw-b |
+| 4317 / 4318 | otel-gateway | OTLP gRPC / HTTP (TLS + jeton) |
+| 8888 | otel-gateway | métriques Prometheus de la gateway |
+| 13133 | otel-gateway | `health_check` |
 | 9092 | kafka-lab | broker Kafka |
-| 5048 | logstash-1, logstash-2 | entrée http de `pool1-gw_http_in` (cas B) |
+| 8080 | Mac (localhost) | Redpanda Console |
 | 8899 | win11-elk (127.0.0.1) | métriques de l'agent |
 
 **Fichiers du dépôt :**
 
 | Fichier | Rôle |
 |---|---|
-| `windows/configotel-win-modif.yml` | **configuration de l'agent en place** (reconstruite des captures, corrigée) |
-| `otel-gateway/agent-contrib-windows.yaml` | configuration de l'agent du premier test A/B (historique) |
-| `otel-gateway/gw-transform-snr.yaml` | processeur `transform/snr` des gateways (ligne Snare, champs `event.*`) |
-| `otel-gateway/gw-transform-passthrough.yaml` | processeur `transform/passthrough` (mode relais, actif) |
-| `otel-gateway/gen-transform.py` | génère `gw-transform-winlogbeat.yaml` à partir de la transformation OTTL du lab |
-| `otel-gateway/gw-transform-winlogbeat.yaml` | **généré** : processeur `transform/winlogbeat` (mode Winlogbeat) |
-| `otel-gateway/gw-a-kafka.yaml` | gateway A (Kafka) |
-| `otel-gateway/gw-a-capture.yaml` | ajout à gw-a : capture des lots reçus des agents (pour le rejeu) |
-| `otel-gateway/gw-b-logstash.yaml` | gateway B (Logstash HTTP) |
-| `otel-gateway/run-gateways.sh` | déploie, valide et (re)lance les deux gateways |
-| `otel-gateway/replay.py` | test de charge : rejoue les lots capturés vers une gateway |
-| `otel-gateway/compare-fields.py` | comparaison champ par champ de deux data streams |
-| `logstash/pipelines/pool1-gw_kafka_in.conf` | Logstash, cas A |
-| `logstash/pipelines/pool1-gw_http_in.conf` (+ `.settings.json`) | Logstash, cas B |
-| `windows/contrib-gw-setup-admin.ps1` | installation de l'agent sous SYSTEM (à lancer en administrateur, une fois) |
-| `windows/contrib-gw-apply-admin.ps1` | remplacement de la configuration de l'agent et relance (administrateur) |
-| `alerting/data-views.json` | vues de données Kibana, dont celles des chemins A et B |
-| `docs/render-otel-gateway-doc.py` | régénère cette doc depuis `docs/OTEL-GATEWAY-KAFKA-LOGSTASH.src.md` |
-| `windows/proc-sampler.ps1` | mesure CPU et mémoire des collecteurs sur la VM (reconnaît `otelcol-contrib`) |
+| `windows/configotel-win-modif.yml` | **configuration de l'agent** (un fichier) |
+| `otel-gateway/gateway.yaml` | **configuration de la gateway** (un fichier) |
+| `otel-gateway/run-gateway.sh` | déploie, valide et (re)lance la gateway |
+| `otel-gateway/exemples/*.json` | exemples de messages Kafka (3 encodages) |
+| `otel-gateway/replay.py` | test de charge : rejoue des lots OTLP capturés vers la gateway |
+| `otel-gateway/compare-fields.py` | comparaison de champs entre data streams (format Winlogbeat `winlog.*`, test A/B) |
+| `logstash/pipelines/pool1-gw_kafka_in.conf` | Logstash : lecture de Kafka |
+| `windows/contrib-gw-setup-admin.ps1` | première installation de l'agent sous SYSTEM (administrateur) |
+| `windows/contrib-gw-apply-admin.ps1` | changement de configuration de l'agent et relance (administrateur) |
+| `windows/winrun.sh` | exécution de scripts dans la VM depuis le Mac (sans droits d'administrateur) |
+| `alerting/data-views.json` | vues de données Kibana, dont celle du chemin Kafka |
+| `docs/render-otel-gateway-doc.py` | régénère cette doc |
 
 ---
 
@@ -235,7 +1311,7 @@ Pour un parc de plus de 10 000 hosts, un certificat par host n'est pas gérable.
   - vérifié dans le lab : **HTTP 401 sans jeton**.
 - **Le jeton n'est jamais affiché ni passé en argument :**
   - sur le Mac, il est dans `.env` (`OTEL_GW_TOKEN`) ;
-  - sur la gateway, il est dans `/etc/otelcol-gw/gw-{a,b}.env` (mode 600), écrit par l'entrée standard ;
+  - sur la gateway, il est dans `/etc/otelcol-gw/gateway.env` (mode 600), écrit par l'entrée standard ;
   - sur la VM, il est dans `C:\otelcol-contrib\gw.token`, avec une ACL qui ne laisse que SYSTEM en lecture et les administrateurs ; la copie de dépôt `C:\elk\gw.token` est supprimée.
 - **Kafka (lab) :** PLAINTEXT. En production : SASL_SSL (SCRAM-SHA-512), avec **2 comptes** seulement (producteur des gateways, consommateur Logstash). Les hosts ne parlent jamais à Kafka.
 - **Entrée http de Logstash (B, lab) :** ni TLS ni authentification.
@@ -244,7 +1320,7 @@ Pour un parc de plus de 10 000 hosts, un certificat par host n'est pas gérable.
 
 ## 6. Mise en place pas à pas
 
-Toutes les commandes se lancent depuis `elk-lab/` sur le Mac (`orb` = `~/.orbstack/bin/orb`).
+Commandes lancées depuis `elk-lab/` sur le Mac (`orb` = `~/.orbstack/bin/orb`).
 
 ### 6.1 Kafka (conteneur `kafka-lab`)
 
@@ -262,31 +1338,30 @@ docker run -d --name kafka-lab --hostname kafka-lab --restart unless-stopped \
   -e KAFKA_HEAP_OPTS="-Xms512m -Xmx512m" \
   apache/kafka:3.9.1
 
-# Topic : 6 partitions (3 consommateurs par nœud Logstash × 2 nœuds), rétention 24 h
 docker exec kafka-lab /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
   --create --topic windows-eventlog --partitions 6 --replication-factor 1 \
   --config retention.ms=86400000 --config compression.type=producer
 ```
 
-Les machines OrbStack (gateway, Logstash) joignent le broker par `kafka-lab.orb.local:9092`, l'adresse annoncée.
-
-### 6.2 Binaire Contrib sur la gateway
+### 6.2 Redpanda Console
 
 ```bash
-orb -m otel-gateway -u root sh -c 'mkdir -p /opt/otelcol-gw/bin /opt/otelcol-gw/capture && cd /opt/otelcol-gw &&
+docker run -d --name redpanda-console --hostname redpanda-console --restart unless-stopped \
+  -p 8080:8080 -e KAFKA_BROKERS=kafka-lab.orb.local:9092 redpandadata/console:v2.8.5
+```
+
+http://localhost:8080 → *Topics* → `windows-eventlog` → *Messages* : un message par événement (JSON).
+
+### 6.3 Binaire Contrib sur la gateway
+
+```bash
+orb -m otel-gateway -u root sh -c 'mkdir -p /opt/otelcol-gw/bin && cd /opt/otelcol-gw &&
   curl -sSfL -o contrib.tgz https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.166.0/otelcol-contrib_0.166.0_linux_arm64.tar.gz &&
   tar -xzf contrib.tgz -C bin otelcol-contrib && bin/otelcol-contrib --version'
+orb -m otel-gateway -u root systemctl stop otelcol-contrib     # gateway soc-lab : même port 4317
 ```
 
-Le paquet soc-lab déjà installé (`/usr/bin/otelcol-contrib` 0.164.0, service `otelcol-contrib`) n'est pas modifié. Mais **son service doit être arrêté**, car il utilise le même port 4317 :
-
-```bash
-orb -m otel-gateway -u root systemctl stop otelcol-contrib
-```
-
-### 6.3 Certificat serveur des gateways
-
-Il est émis par la CA du lab (volume `elk-lab_certs`), avec l'outil d'Elasticsearch :
+### 6.4 Certificat serveur de la gateway
 
 ```bash
 docker exec elk-lab-es01-1 bash -c '/usr/share/elasticsearch/bin/elasticsearch-certutil cert --silent --pem \
@@ -297,85 +1372,51 @@ docker cp elk-lab-es01-1:/tmp/otel-gateway-cert.zip <dossier temporaire>/ && unz
 orb -m otel-gateway -u root mkdir -p /etc/otelcol-gw/certs
 orb -m otel-gateway -u root sh -c 'umask 077; cat > /etc/otelcol-gw/certs/otel-gateway.key' < otel-gateway/otel-gateway.key
 orb -m otel-gateway -u root sh -c 'cat > /etc/otelcol-gw/certs/otel-gateway.crt' < otel-gateway/otel-gateway.crt
-orb -m otel-gateway -u root chmod 700 /etc/otelcol-gw/certs
 ```
 
-> L'IP d'une machine OrbStack peut changer. Si c'est le cas, réémettez le certificat avec la nouvelle IP, ou faites viser le nom par les agents.
+La CA du lab est conservée lors d'une recréation du cluster (volume `elk-lab_certs`) : ce certificat reste valable.
 
-### 6.4 Jeton des agents
-
-Il est créé une fois dans `.env` et n'est jamais affiché :
+### 6.5 Jeton des agents
 
 ```bash
 grep -q '^OTEL_GW_TOKEN=' .env || printf '\nOTEL_GW_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env
 ```
 
-### 6.5 Gateways
+### 6.6 Gateway
 
 ```bash
-GW_MODE=passthrough ./otel-gateway/run-gateways.sh      # mode relais (actif) : transform/snr + transform/passthrough
-./otel-gateway/run-gateways.sh                          # mode Winlogbeat : transform/snr + transform/winlogbeat
-GW_DATASET_SUFFIX=_load ./otel-gateway/run-gateways.sh  # test de charge (mode Winlogbeat) : gw_kafka_load / gw_logstash_load, sans capture
-./otel-gateway/run-gateways.sh stop                     # arrêt
+./otel-gateway/run-gateway.sh          # copie gateway.yaml, écrit gateway.env, valide, relance otelcol-gateway
+./otel-gateway/run-gateway.sh stop
 ```
 
-Le script fait cinq choses :
-1. il régénère `gw-transform-winlogbeat.yaml` et copie le fichier du mode choisi en `/etc/otelcol-gw/gw-transform-active.yaml` ;
-2. il copie `gw-transform-snr.yaml`, `gw-a-kafka.yaml`, `gw-a-capture.yaml` et `gw-b-logstash.yaml` dans `/etc/otelcol-gw/` ;
-3. il écrit `gw-a.env` et `gw-b.env` (`GW_TOKEN`, `GW_NAME`, `GW_DATASET`, `GW_DS_SUFFIX`, `GW_TRANSFORM`, `GOMAXPROCS=2`) ;
-4. il valide les deux configurations (`otelcol-contrib validate`) ;
-5. il relance `otelcol-gw-a` et `otelcol-gw-b` avec `systemd-run` (`MemoryMax=2G`).
+Unité systemd transitoire : à relancer après un redémarrage de la machine `otel-gateway`.
 
-Composition d'une gateway : `--config gw-transform-active.yaml --config gw-transform-snr.yaml --config gw-a-kafka.yaml [--config gw-a-capture.yaml]`. Les pipelines citent le processeur du mode par une variable : `processors: [memory_limiter, transform/snr, "${env:GW_TRANSFORM}", batch/kafka]`.
+### 6.7 Pipeline Logstash
 
-### 6.6 Pipelines Logstash (gestion centralisée)
-
-Les deux pipelines sont publiés **un par un**. `./logstash/deploy.sh pipelines` republierait tout le dossier, y compris l'ancien `pool1-otlp_in.conf` (celui du plantage mémoire du 25/11).
+Publié par la gestion centralisée : `./logstash/deploy.sh pipelines` (tous les fichiers de `logstash/pipelines/`), ou seul :
 
 ```bash
 P=$(grep '^ELASTIC_PASSWORD=' .env | cut -d= -f2-)
-for id in pool1-gw_kafka_in pool1-gw_http_in; do
-  python3 - "$id" > /tmp/$id.json <<'PY'
-import json, os, sys
-i = sys.argv[1]; conf = f"logstash/pipelines/{i}.conf"; st = f"logstash/pipelines/{i}.settings.json"
-settings = {"pipeline.workers": 2, "queue.type": "memory"}
-if os.path.exists(st): settings.update(json.load(open(st)))
-print(json.dumps({"description": "Géré par elk-lab/" + conf, "pipeline": open(conf).read(), "settings": settings}))
-PY
-  curl -s -u "elastic:$P" -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
-    -X PUT "http://localhost:5601/api/logstash/pipeline/$id" -d @/tmp/$id.json -w "$id : %{http_code}\n"
-done
+python3 -c 'import json; c="logstash/pipelines/pool1-gw_kafka_in.conf"; print(json.dumps({"description":"Géré par elk-lab/"+c,"pipeline":open(c).read(),"settings":{"pipeline.workers":2,"queue.type":"memory"}}))' |
+  curl -s -u "elastic:$P" -H 'kbn-xsrf: true' -H 'Content-Type: application/json' -X PUT http://localhost:5601/api/logstash/pipeline/pool1-gw_kafka_in -d @- -w "%{http_code}\n"
 ```
 
-Les deux nœuds du pool1 chargent les pipelines en 30 à 40 secondes (`curl 127.0.0.1:9600/_node/pipelines` sur chaque nœud).
+La gestion centralisée exige une licence payante ou d'essai (voir 9.10).
 
-### 6.7 Agent Windows
+### 6.8 Agent Windows
 
-Depuis le Mac, on dépose les fichiers dans `C:\elk\` de la VM. Le jeton est mis dans un fichier temporaire, sans retour à la ligne, et jamais affiché.
+Première installation (dépôt des fichiers dans `C:\elk\`, jeton sans retour à la ligne, jamais affiché) :
 
 ```bash
 umask 077; printf '%s' "$(grep '^OTEL_GW_TOKEN=' .env | cut -d= -f2-)" > /tmp/gw.token
-./windows/winrun.sh - otel-gateway/agent-contrib-windows.yaml /tmp/gw.token \
-  windows/proc-sampler.ps1 windows/contrib-gw-setup-admin.ps1 <<'EOF'
-foreach ($p in 4317, 5317) { (Test-NetConnection 192.168.139.138 -Port $p -WarningAction SilentlyContinue).TcpTestSucceeded }
+./windows/winrun.sh - windows/configotel-win-modif.yml /tmp/gw.token windows/proc-sampler.ps1 windows/contrib-gw-setup-admin.ps1 <<'EOF'
+(Test-NetConnection 192.168.139.138 -Port 4317 -WarningAction SilentlyContinue).TcpTestSucceeded
 EOF
 ```
 
-Puis, **dans la VM, dans un PowerShell « Exécuter en tant qu'administrateur »** :
+puis, dans la VM, en administrateur : `powershell -ExecutionPolicy Bypass -File C:\elk\contrib-gw-setup-admin.ps1`.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File C:\elk\contrib-gw-setup-admin.ps1
-```
-
-Ce script fait quatre choses :
-1. il valide la configuration ;
-2. il installe la configuration et le jeton (avec l'ACL), puis supprime `C:\elk\gw.token` ;
-3. il crée la tâche SYSTEM `otelcol-contrib-gw` et met `proc-sampler` à jour ;
-4. il vérifie le tout au bout de 60 s.
-
-Le collecteur doit tourner sous **SYSTEM** pour lire Security. `vmrun` n'a qu'un jeton filtré par l'UAC, sans droits d'administrateur.
-
-**Changer la configuration de l'agent** (config en place : `windows/configotel-win-modif.yml`) :
+Changement de configuration :
 
 ```bash
 ./windows/winrun.sh - windows/configotel-win-modif.yml <<'EOF'
@@ -383,28 +1424,22 @@ Le collecteur doit tourner sous **SYSTEM** pour lire Security. `vmrun` n'a qu'un
 EOF
 ```
 
-puis, dans la VM, en administrateur :
-
-```powershell
-powershell -ExecutionPolicy Bypass -File C:\elk\contrib-gw-apply-admin.ps1     # option -Config <autre fichier>
-```
-
-Le script valide, sauvegarde l'ancienne config (`agent-gw.yaml.bak-<date>`), installe la nouvelle, relance la tâche et affiche au bout de 45 s les compteurs et **les erreurs du lancement en cours seulement** (lignes du journal après le dernier « Everything is ready »).
+puis, dans la VM, en administrateur : `powershell -ExecutionPolicy Bypass -File C:\elk\contrib-gw-apply-admin.ps1` (validation, sauvegarde `agent-gw.yaml.bak-<date>`, relance, compteurs et erreurs du lancement en cours).
 
 ---
 
 ## 7. Configurations complètes
 
-Contenu des fichiers en place, recopié à la génération de cette doc.
+Contenu des fichiers en place, recopié à la génération.
 
-### 7.1 Agent Windows en place — `windows/configotel-win-modif.yml`
+### 7.1 Agent Windows — `windows/configotel-win-modif.yml`
 
 Reconstruite le 04/12 à partir de captures d'écran, puis :
-- corrigée : chemins `Program-Inventory` et `SMBClient/Operational`, EventID CAPI2 (11, 70, 90), TPM lu dans System, USBHUB3 désactivé (journal « Analytic »), motifs `[^<]*` des règles 4 et 5, `error_mode` ;
-- règles 3 (4648 `taskhost.exe`) et 6 (4657 hors `%%1904/1905/1906`) déplacées de `filter/security` vers des blocs `<Suppress>` de la requête Security ;
-- processeur `attributes` supprimé : `tags` et `environment` passés dans `resource/agent` (une fois par lot) ; `mosbeatsversion` retiré ;
-- `transform/snr` (réécrit pour lire le `body` au lieu du XML) puis **déplacé sur les gateways** ;
-- exporters et service : ceux de l'agent du test A/B (les captures s'arrêtaient à `exporters:`).
+- corrigée : chemins `Program-Inventory` et `SMBClient/Operational`, EventID CAPI2 (11, 70, 90), TPM lu dans System, USBHUB3 désactivé (journal « Analytic »), motifs `[^<]*` des règles 4 et 5 ;
+- règles 3 (4648 `taskhost.exe`) et 6 (4657 hors `%%1904/1905/1906`) déplacées de `filter/security` vers des `<Suppress>` de la requête Security ;
+- processeur `attributes` supprimé : `tags` et `environment` dans `resource/agent` ; `mosbeatsversion` retiré ;
+- `transform/snr` lit le `body` décodé (et non le XML) ; il est sur l'agent depuis le 07/12 ;
+- un seul exportateur (gateway A) ; exporters et service repris de l'agent du lab (les captures s'arrêtaient à `exporters:`).
 
 ```yaml
 # Reconstruit le 2026-12-04 à partir de 16 photos d'écran de « configotel-win-modif.yml » (OTEL > Otel Windows Conf).
@@ -938,285 +1973,11 @@ processors:
   #           IsMatch(attributes["log.record.original"], "USB Mass Storage Device")
   #         )
 
-  # 2026-12-04 : transform/snr DÉPLACÉ sur les gateways (otel-gateway/gw-transform-snr.yaml) : l'agent transmet le body
-  #   brut du récepteur, la gateway calcule host.name, log.channel, event.*, snr. Même résultat, moins de travail par poste,
-  #   et un seul endroit à modifier pour tout le parc.
-
-  # 2026-12-04 : transform/clean_message supprimé (le message est nettoyé dans transform/snr, avant la ligne snr).
-
-
-# ============================================================================================================
-# À PARTIR D'ICI : NON VISIBLE SUR LES CAPTURES. 2026-12-04 : exporters, extensions et télémétrie de l'agent
-# déjà en place sur win11-elk (otel-gateway/agent-contrib-windows.yaml) : envoi aux deux gateways du test
-#   otlp_grpc/gw_a -> otel-gateway:4317 -> Kafka -> Logstash -> logs-windows.gw_kafka-default
-#   otlp_grpc/gw_b -> otel-gateway:5317 -> Logstash (http) -> logs-windows.gw_logstash-default
-# TLS côté serveur (CA du lab) + jeton bearer (C:\otelcol-contrib\gw.token), aucun certificat client.
-# filter/usbhub3 reste désactivé (sa 1re règle viderait un pipeline commun).
-# ============================================================================================================
-extensions:
-  file_storage/agent:
-    directory: C:\otelcol-contrib\storage-gw
-    create_directory: true
-  bearertokenauth/gw:
-    scheme: Bearer
-    filename: C:\otelcol-contrib\gw.token
-
-exporters:
-  otlp_grpc/gw_a:
-    endpoint: 192.168.139.138:4317
-    tls: &tls
-      ca_file: C:\otelcol-contrib\ca.crt
-      server_name_override: otel-gateway.orb.local
-    auth: { authenticator: bearertokenauth/gw }
-    compression: zstd
-    sending_queue: { enabled: true, storage: file_storage/agent }
-    retry_on_failure: { enabled: true, max_elapsed_time: 0 }
-  otlp_grpc/gw_b:
-    endpoint: 192.168.139.138:5317
-    tls: *tls
-    auth: { authenticator: bearertokenauth/gw }
-    compression: zstd
-    sending_queue: { enabled: true, storage: file_storage/agent }
-    retry_on_failure: { enabled: true, max_elapsed_time: 0 }
-
-service:
-  extensions: [file_storage/agent, bearertokenauth/gw]
-  pipelines:
-    logs/security:
-      receivers: [windows_event_log/security]
-      processors: [filter/security, resource/agent, attributes/elasticsearch, batch]
-      exporters: [otlp_grpc/gw_a, otlp_grpc/gw_b]
-    # logs/usbhub3 : désactivé (voir windows_event_log/usbhub3)
-    logs/autres:
-      receivers:
-        - windows_event_log/setup
-        - windows_event_log/system
-        - windows_event_log/windows_powershell
-        - windows_event_log/program_inventory
-        - windows_event_log/auth_policy_dc
-        - windows_event_log/protected_user_dc
-        - windows_event_log/bits
-        - windows_event_log/capi2
-        - windows_event_log/codeintegrity
-        - windows_event_log/dhcp
-        - windows_event_log/driverframework
-        - windows_event_log/forwarding
-        - windows_event_log/kernel_pnp
-        - windows_event_log/lsa
-        - windows_event_log/networkprofile
-        - windows_event_log/ntlm
-        - windows_event_log/powershell_operational
-        - windows_event_log/dsc
-        - windows_event_log/smbserver_audit
-        - windows_event_log/smartcard
-        - windows_event_log/smbclient_operational
-        - windows_event_log/smbclient_security
-        - windows_event_log/smbserver_security
-        - windows_event_log/taskscheduler
-        - windows_event_log/ts_remote
-        - windows_event_log/tpm
-        - windows_event_log/windowsupdate
-        - windows_event_log/wmi
-        - windows_event_log/firewall
-        - windows_event_log/printservice
-        - windows_event_log/defender
-      processors: [resource/agent, attributes/elasticsearch, batch]
-      exporters: [otlp_grpc/gw_a, otlp_grpc/gw_b]
-  telemetry:
-    logs:
-      level: info
-    metrics:
-      level: basic
-      readers:
-        - pull:
-            exporter:
-              prometheus:
-                host: 127.0.0.1
-                port: 8899
-```
-
-### 7.2 Gateway A (Kafka) — `otel-gateway/gw-a-kafka.yaml`
-
-```yaml
-# Gateway OTel Contrib 0.166.0 — cas A : agent → gateway → Kafka ← Logstash.
-# Machine OrbStack otel-gateway (192.168.139.138), lancée par otel-gateway/run-gateways.sh :
-#   otelcol-contrib --config gw-transform-<mode>.yaml --config gw-transform-snr.yaml --config gw-a-kafka.yaml [--config gw-a-capture.yaml]
-#   (<mode> = winlogbeat ou passthrough, selon GW_MODE)
-# Variables (fichier /etc/otelcol-gw/gw.env, mode 600) : GW_TOKEN (jeton des agents), GW_NAME, GW_DATASET.
-#
-# Entrée : OTLP gRPC 4317 / HTTP 4318, TLS côté serveur (certificat signé par la CA du lab), AUCUN certificat
-# client : les agents s'authentifient par jeton bearer.
-# Sortie : topic Kafka windows-eventlog, encoding raw = 1 message JSON par événement (le body Winlogbeat).
-# Capture des lots reçus (avant transformation) : gw-a-capture.yaml, ajouté hors test de charge (run-gateways.sh).
-extensions:
-  bearertokenauth/agents:
-    scheme: Bearer
-    tokens: ["${env:GW_TOKEN}"]
-  health_check:
-    endpoint: 0.0.0.0:13133
-
-receivers:
-  otlp:
-    protocols:
-      grpc:
-        endpoint: 0.0.0.0:4317
-        tls: &tls
-          cert_file: /etc/otelcol-gw/certs/otel-gateway.crt
-          key_file: /etc/otelcol-gw/certs/otel-gateway.key
-        auth: { authenticator: bearertokenauth/agents }
-        keepalive:
-          server_parameters:
-            max_connection_age: 10m          # rééquilibre les connexions gRPC longues derrière un répartiteur
-            max_connection_age_grace: 30s
-      http:
-        endpoint: 0.0.0.0:4318
-        tls: *tls
-        auth: { authenticator: bearertokenauth/agents }
-
-processors:
-  memory_limiter:
-    check_interval: 1s
-    limit_mib: 1536
-    spike_limit_mib: 384
-  batch/kafka:
-    send_batch_size: 1000
-    send_batch_max_size: 2000
-    timeout: 1s
-
-exporters:
-  kafka:
-    brokers: ["kafka-lab.orb.local:9092"]   # lab : PLAINTEXT ; production : SASL_SSL (SCRAM), 1 compte producteur
-    logs:
-      topic: windows-eventlog
-      encoding: raw                         # body map -> JSON ; attributs de ressource et d'enregistrement ignorés
-    producer:
-      compression: zstd
-      required_acks: -1                     # tous les réplicas
-      max_message_bytes: 1000000
-    sending_queue:
-      enabled: true
-      queue_size: 20000
-    retry_on_failure:
-      enabled: true
-
-service:
-  extensions: [bearertokenauth/agents, health_check]
-  pipelines:
-    logs:
-      receivers: [otlp]
-      # 2026-12-04 : essai SANS transform/passthrough -> message Kafka = body seul, documents tous refusés par Elasticsearch
-      #   (failure store : « Cannot write to a field alias [message] », modèle logs-*.otel-*). Rétabli le même jour.
-      processors: [memory_limiter, transform/snr, "${env:GW_TRANSFORM}", batch/kafka]   # transform/winlogbeat ou transform/passthrough (GW_MODE)
-      exporters: [kafka]
-  telemetry:
-    logs:
-      level: info
-    metrics:
-      level: normal
-      readers:
-        - pull:
-            exporter:
-              prometheus:
-                host: 0.0.0.0
-                port: 8888
-```
-
-### 7.3 Gateway B (Logstash HTTP) — `otel-gateway/gw-b-logstash.yaml`
-
-```yaml
-# Gateway OTel Contrib 0.166.0 — cas B : agent → gateway → Logstash (sans Kafka).
-# Machine OrbStack otel-gateway, lancée par otel-gateway/run-gateways.sh :
-#   otelcol-contrib --config gw-transform-<mode>.yaml --config gw-transform-snr.yaml --config gw-b-logstash.yaml
-#   (<mode> = winlogbeat ou passthrough, selon GW_MODE)
-# Variables : GW_TOKEN, GW_NAME, GW_DATASET (fichier /etc/otelcol-gw/gw.env).
-#
-# Contrib n'a pas d'exportateur « logstash » (protocole Beats) et Logstash n'a pas d'entrée OTLP :
-# OTLP/HTTP en JSON vers l'entrée http de Logstash (pipeline pool1-gw_http_in, port 5048), qui extrait le body
-# de chaque logRecord (déjà au format Winlogbeat). Une requête = un lot : 100 événements au plus, pour le tas
-# de Logstash (512 Mo dans le lab).
-# Pas de répartition entre logstash-1 et logstash-2 : otlp_http n'a qu'une adresse (il faudrait un répartiteur
-# HTTP devant Logstash).
-extensions:
-  bearertokenauth/agents:
-    scheme: Bearer
-    tokens: ["${env:GW_TOKEN}"]
-  health_check:
-    endpoint: 0.0.0.0:13134
-
-receivers:
-  otlp:
-    protocols:
-      grpc:
-        endpoint: 0.0.0.0:5317
-        tls: &tls
-          cert_file: /etc/otelcol-gw/certs/otel-gateway.crt
-          key_file: /etc/otelcol-gw/certs/otel-gateway.key
-        auth: { authenticator: bearertokenauth/agents }
-        keepalive:
-          server_parameters:
-            max_connection_age: 10m
-            max_connection_age_grace: 30s
-      http:
-        endpoint: 0.0.0.0:5318
-        tls: *tls
-        auth: { authenticator: bearertokenauth/agents }
-
-processors:
-  memory_limiter:
-    check_interval: 1s
-    limit_mib: 1536
-    spike_limit_mib: 384
-  batch/logstash:
-    send_batch_size: 100
-    send_batch_max_size: 100
-    timeout: 1s
-
-exporters:
-  otlp_http/logstash:
-    endpoint: http://logstash-1.orb.local:5048
-    logs_endpoint: http://logstash-1.orb.local:5048/v1/logs
-    encoding: json
-    compression: none
-    timeout: 30s
-    sending_queue:
-      enabled: true
-      queue_size: 2000
-      num_consumers: 2        # 2026-12-01 : 4 envois simultanés + pipeline Logstash par défaut = OOM de logstash-1
-    retry_on_failure:
-      enabled: true
-
-service:
-  extensions: [bearertokenauth/agents, health_check]
-  pipelines:
-    logs:
-      receivers: [otlp]
-      processors: [memory_limiter, transform/snr, "${env:GW_TRANSFORM}", batch/logstash]   # transform/winlogbeat ou transform/passthrough (GW_MODE)
-      exporters: [otlp_http/logstash]
-  telemetry:
-    logs:
-      level: info
-    metrics:
-      level: normal
-      readers:
-        - pull:
-            exporter:
-              prometheus:
-                host: 0.0.0.0
-                port: 8889
-```
-
-### 7.4 Transformation `snr` (les deux gateways) — `otel-gateway/gw-transform-snr.yaml`
-
-Ligne au format **Snare MSWinEventLog** (15 champs séparés par des tabulations, lue par un SIEM) et champs `host.name`, `log.channel`, `event.code`, `event.provider`, `event.record_id`, `event.keywords`. Lit le `body` décodé par le récepteur (et non le XML brut) : message décodé et nettoyé **avant** insertion, EventID correct avec `Qualifiers`, keywords en texte (`Audit Success`) avec l'hexadécimal en secours, listes vides gérées (`Len(…) > 0`). Valeurs de secours en cascade : chaque `set … where X == nil` ne s'applique que si les précédents n'ont rien trouvé ; `cache` est une mémoire de travail non exportée.
-
-```yaml
-# Transformation snr (ligne au format Snare MSWinEventLog + champs event.*, log.channel, host.name), faite par les
-# GATEWAYS depuis le 2026-12-04 (avant : sur l'agent, windows/configotel-win-modif.yml). Ajoutée aux deux gateways par
-# run-gateways.sh, AVANT transform/winlogbeat ou transform/passthrough : elle lit le body tel que le récepteur windows_event_log de l'agent l'a produit
-# et écrit des attributs ; le processeur du mode (relais ou Winlogbeat) les transmet ensuite.
-# Seulement pour les événements Windows (conditions) : les autres logs passent sans rien recevoir.
-# Même contenu que la version agent (valeurs de secours en cascade, message nettoyé avant la ligne snr).
-processors:
+  # 2026-12-07 : transform/snr de retour sur l'AGENT (la gateway ne fait plus que relayer, otel-gateway/gateway.yaml).
+  #   Ligne au format Snare MSWinEventLog (15 champs séparés par des tabulations) + host.name, log.channel, event.code,
+  #   event.provider, event.record_id, event.keywords. Lit le body décodé par le récepteur (pas le XML brut).
+  #   Seulement pour les événements Windows (conditions). Valeurs de secours en cascade : chaque « set … where X == nil »
+  #   ne s'applique que si les précédents n'ont rien trouvé ; cache = mémoire de travail, non exportée.
   transform/snr:
     error_mode: ignore
     log_statements:
@@ -1260,27 +2021,143 @@ processors:
 
           # Ligne snr (format Snare MSWinEventLog) : mêmes champs et séparateurs qu'avant
           - set(attributes["snr"], Concat([cache["computer"], "\tMSWinEventLog\t1\t", cache["channel"], "\t", cache["recordid"], "\tN/A\t", cache["eventid"], "\t", cache["provider"], "\tN/A\tN/A\t", cache["keywords"], "\t", cache["computer"], "\tN/A\t\t", cache["message"]], ""))
+
+  # 2026-12-04 : transform/clean_message supprimé (le message est nettoyé dans transform/snr, avant la ligne snr).
+
+
+# ============================================================================================================
+# À PARTIR D'ICI : NON VISIBLE SUR LES CAPTURES. Exporters, extensions et télémétrie de l'agent du lab.
+# 2026-12-07 : une seule gateway (architecture retenue) ; la gateway B (Logstash HTTP) est abandonnée :
+#   otlp_grpc/gw_a -> otel-gateway:4317 -> Kafka (windows-eventlog) -> Logstash -> logs-windowseventlogreceiver_gw_kafka.otel-default
+# TLS côté serveur (CA du lab) + jeton bearer (C:\otelcol-contrib\gw.token), aucun certificat client.
+# filter/usbhub3 reste désactivé (sa 1re règle viderait un pipeline commun).
+# ============================================================================================================
+extensions:
+  file_storage/agent:
+    directory: C:\otelcol-contrib\storage-gw
+    create_directory: true
+  bearertokenauth/gw:
+    scheme: Bearer
+    filename: C:\otelcol-contrib\gw.token
+
+exporters:
+  otlp_grpc/gw_a:
+    endpoint: 192.168.139.138:4317
+    tls: &tls
+      ca_file: C:\otelcol-contrib\ca.crt
+      server_name_override: otel-gateway.orb.local
+    auth: { authenticator: bearertokenauth/gw }
+    compression: zstd
+    sending_queue: { enabled: true, storage: file_storage/agent }
+    retry_on_failure: { enabled: true, max_elapsed_time: 0 }
+
+service:
+  extensions: [file_storage/agent, bearertokenauth/gw]
+  pipelines:
+    logs/security:
+      receivers: [windows_event_log/security]
+      processors: [filter/security, resource/agent, attributes/elasticsearch, transform/snr, batch]
+      exporters: [otlp_grpc/gw_a]
+    # logs/usbhub3 : désactivé (voir windows_event_log/usbhub3)
+    logs/autres:
+      receivers:
+        - windows_event_log/setup
+        - windows_event_log/system
+        - windows_event_log/windows_powershell
+        - windows_event_log/program_inventory
+        - windows_event_log/auth_policy_dc
+        - windows_event_log/protected_user_dc
+        - windows_event_log/bits
+        - windows_event_log/capi2
+        - windows_event_log/codeintegrity
+        - windows_event_log/dhcp
+        - windows_event_log/driverframework
+        - windows_event_log/forwarding
+        - windows_event_log/kernel_pnp
+        - windows_event_log/lsa
+        - windows_event_log/networkprofile
+        - windows_event_log/ntlm
+        - windows_event_log/powershell_operational
+        - windows_event_log/dsc
+        - windows_event_log/smbserver_audit
+        - windows_event_log/smartcard
+        - windows_event_log/smbclient_operational
+        - windows_event_log/smbclient_security
+        - windows_event_log/smbserver_security
+        - windows_event_log/taskscheduler
+        - windows_event_log/ts_remote
+        - windows_event_log/tpm
+        - windows_event_log/windowsupdate
+        - windows_event_log/wmi
+        - windows_event_log/firewall
+        - windows_event_log/printservice
+        - windows_event_log/defender
+      processors: [resource/agent, attributes/elasticsearch, transform/snr, batch]
+      exporters: [otlp_grpc/gw_a]
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: basic
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8899
 ```
 
-### 7.5 Mode relais — `otel-gateway/gw-transform-passthrough.yaml`
+### 7.2 Gateway — `otel-gateway/gateway.yaml`
 
 ```yaml
-# Mode RELAIS des gateways (GW_MODE=passthrough ./otel-gateway/run-gateways.sh) — 2026-12-04.
-# La gateway transmet l'événement TEL QUE L'AGENT LE PRODUIT, sans format Winlogbeat. Le seul travail est de le mettre
-# dans le body (l'exportateur kafka « raw » ne transmet que le body, et Logstash ne lit que lui), avec la structure
-# OTel de l'exportateur elasticsearch en mode otel :
-#   @timestamp             heure de l'événement (system_time du récepteur Windows, sinon heure du log)
-#   observed_timestamp     heure de lecture par l'agent
-#   severity_text
-#   body.structured        body produit par le récepteur (ou body.text si c'est une chaîne)
-#   attributes             TOUS les attributs posés par l'agent (tags, environment, snr, event.code, log.record.original…)
-#   resource.attributes    ressource de l'agent (host.name, agent.*)
-#   data_stream.*          pris dans les attributs data_stream.* de l'agent (retirés de attributes),
-#                          sinon logs / GW_DATASET / default
-#                          + suffixe de la gateway (GW_DS_SUFFIX) inséré avant « .otel »
-# -> avec configotel-win-modif.yml : logs-windowseventlogreceiver_gw_kafka.otel-default (A)
-#    et logs-windowseventlogreceiver_gw_logstash.otel-default (B) (modèle d'index logs-*.otel-*).
+# Gateway OTel Contrib 0.166.0 — architecture retenue : agent → gateway → Kafka ← Logstash → Elasticsearch.
+# FICHIER UNIQUE (2026-12-07) : réception, mise en forme et envoi vers Kafka. Remplace l'assemblage
+# gw-transform-*.yaml + gw-transform-snr.yaml + gw-a-kafka.yaml (+ gw-a-capture.yaml) du test A/B.
+# La transformation snr est faite par l'AGENT (windows/configotel-win-modif.yml) ; la gateway ne fait que relayer.
+#
+# Machine OrbStack otel-gateway (192.168.139.138), unité systemd otelcol-gateway, lancée par otel-gateway/run-gateway.sh :
+#   otelcol-contrib --config /etc/otelcol-gw/gateway.yaml
+# Variables (/etc/otelcol-gw/gateway.env, mode 600) : GW_TOKEN (jeton des agents), GW_NAME, GW_DATASET, GW_DS_SUFFIX.
+#
+# Entrée : OTLP gRPC 4317 / HTTP 4318, TLS côté serveur (certificat signé par la CA du lab), AUCUN certificat client :
+#   les agents s'authentifient par jeton bearer.
+# Mise en forme (transform/passthrough) : tout l'événement OTel est rangé dans le body, car l'exportateur kafka en
+#   encodage raw n'envoie que le body : @timestamp, body.structured (événement Windows), attributes (dont snr),
+#   resource.attributes (poste, agent), data_stream (de l'agent, + suffixe GW_DS_SUFFIX avant « .otel »).
+# Sortie : topic Kafka windows-eventlog, 1 message JSON = 1 événement ; consultable dans Redpanda Console
+#   (http://localhost:8080). Logstash (pool1-gw_kafka_in) le lit en codec json.
+extensions:
+  bearertokenauth/agents:
+    scheme: Bearer
+    tokens: ["${env:GW_TOKEN}"]
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        tls: &tls
+          cert_file: /etc/otelcol-gw/certs/otel-gateway.crt
+          key_file: /etc/otelcol-gw/certs/otel-gateway.key
+        auth: { authenticator: bearertokenauth/agents }
+        keepalive:
+          server_parameters:
+            max_connection_age: 10m          # rééquilibre les connexions gRPC longues derrière un répartiteur
+            max_connection_age_grace: 30s
+      http:
+        endpoint: 0.0.0.0:4318
+        tls: *tls
+        auth: { authenticator: bearertokenauth/agents }
+
 processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 1536
+    spike_limit_mib: 384
+
+  # Range l'événement OTel complet dans le body (voir l'en-tête). Ne calcule rien : snr et event.* viennent de l'agent.
   transform/passthrough:
     error_mode: ignore
     log_statements:
@@ -1288,359 +2165,142 @@ processors:
         statements:
           - set(cache["src"], body)
           - set(body, {})
+          # heure de l'événement : TimeCreated du récepteur Windows (7 décimales), sinon heure du log, sinon de lecture
           - set(body["@timestamp"], cache["src"]["system_time"]) where IsMap(cache["src"]) and cache["src"]["system_time"] != nil
           - set(body["@timestamp"], FormatTime(time, "%Y-%m-%dT%H:%M:%SZ")) where body["@timestamp"] == nil and time_unix_nano > 0
           - set(body["@timestamp"], FormatTime(observed_time, "%Y-%m-%dT%H:%M:%SZ")) where body["@timestamp"] == nil
           - set(body["observed_timestamp"], FormatTime(observed_time, "%Y-%m-%dT%H:%M:%SZ"))
           - set(body["severity_text"], severity_text) where severity_text != ""
+          # contenu d'origine (body.structured / body.text : noms attendus par le modèle d'index logs-*.otel-*)
           - set(body["body"]["structured"], cache["src"]) where IsMap(cache["src"])
           - set(body["body"]["text"], cache["src"]) where IsString(cache["src"])
           - set(body["attributes"], attributes)
           - set(body["resource"]["attributes"], resource.attributes)
+          # destination : data_stream.* de l'agent, valeurs par défaut sinon
           - set(body["data_stream"]["type"], attributes["data_stream.type"]) where attributes["data_stream.type"] != nil
           - set(body["data_stream"]["type"], "logs") where body["data_stream"]["type"] == nil
           - set(body["data_stream"]["dataset"], attributes["data_stream.dataset"]) where attributes["data_stream.dataset"] != nil
-          # suffixe propre à chaque gateway, inséré avant « .otel » (modèle d'index logs-*.otel-*) : un data stream par chemin
-          #   windowseventlogreceiver.otel -> windowseventlogreceiver_gw_kafka.otel (A) / windowseventlogreceiver_gw_logstash.otel (B)
+          # suffixe de la gateway inséré avant « .otel » : windowseventlogreceiver.otel -> windowseventlogreceiver_gw_kafka.otel
+          #   ($$ : « $ » littéral pour OTTL ; ${env:…} est remplacé par le collecteur au démarrage)
           - replace_pattern(body["data_stream"]["dataset"], "^(.*?)(\\.otel)?$", "$${1}${env:GW_DS_SUFFIX}$${2}") where attributes["data_stream.dataset"] != nil
-          - set(body["data_stream"]["dataset"], "${env:GW_DATASET}") where body["data_stream"]["dataset"] == nil
+          - set(body["dataf_stream"]["dataset"], "${env:GW_DATASET}") where body["data_stream"]["dataset"] == nil
           - set(body["data_stream"]["namespace"], attributes["data_stream.namespace"]) where attributes["data_stream.namespace"] != nil
           - set(body["data_stream"]["namespace"], "default") where body["data_stream"]["namespace"] == nil
           - delete_matching_keys(body["attributes"], "^data_stream\\.")
+          # trace de la gateway qui a transmis
           - set(body["labels"]["otel_gateway"], "${env:GW_NAME}")
+          # tout est dans le body : attributs OTel vidés
           - delete_matching_keys(attributes, ".*")
-```
 
-### 7.6 Mode Winlogbeat — `otel-gateway/gw-transform-winlogbeat.yaml`
+  batch/kafka:
+    send_batch_size: 1000
+    send_batch_max_size: 2000
+    timeout: 1s
 
-**Fichier généré** par `otel-gateway/gen-transform.py` à partir de `transform/winlog` du collecteur du lab (`otel-opamp/otelcol-contrib-windows.yaml`) : document Winlogbeat **imbriqué** dans le body, chaque copie gardée par `valeur != nil`, `agent.*` et `host.name` lus dans la ressource, `data_stream.*` posé par la gateway, `@timestamp` = `system_time`. Ne pas le modifier à la main.
-
-```yaml
-# GÉNÉRÉ par otel-gateway/gen-transform.py depuis otel-opamp/otelcol-contrib-windows.yaml : ne pas modifier à la main.
-# Document Winlogbeat imbriqué dans le body (voir l'en-tête du générateur).
-processors:
-  transform/winlogbeat:
-    error_mode: ignore
-    log_statements:
-      - context: log
-        statements:
-          - 'set(cache["src"], body)'
-          - 'set(body, {})'
-          - 'set(body["winlog"]["api"], "wineventlog")'
-          - 'set(body["winlog"]["channel"], cache["src"]["channel"]) where cache["src"]["channel"] != nil'
-          - 'set(body["winlog"]["computer_name"], cache["src"]["computer"]) where cache["src"]["computer"] != nil'
-          - 'set(body["winlog"]["event_id"], String(cache["src"]["event_id"]["id"])) where cache["src"]["event_id"]["id"] != nil'
-          - 'set(body["winlog"]["record_id"], String(cache["src"]["record_id"])) where cache["src"]["record_id"] != nil'
-          - 'set(body["winlog"]["provider_name"], cache["src"]["provider"]["name"]) where cache["src"]["provider"]["name"] != nil'
-          - 'set(body["winlog"]["provider_guid"], cache["src"]["provider"]["guid"]) where cache["src"]["provider"]["guid"] != nil and (cache["src"]["provider"]["guid"] != nil and cache["src"]["provider"]["guid"] != "")'
-          - 'set(body["winlog"]["event_source"], cache["src"]["provider"]["event_source"]) where cache["src"]["provider"]["event_source"] != nil and (cache["src"]["provider"]["event_source"] != nil and cache["src"]["provider"]["event_source"] != "")'
-          - 'set(body["winlog"]["process"]["pid"], Int(cache["src"]["execution"]["process_id"])) where cache["src"]["execution"]["process_id"] != nil and (cache["src"]["execution"]["process_id"] != nil)'
-          - 'set(body["winlog"]["process"]["thread"]["id"], Int(cache["src"]["execution"]["thread_id"])) where cache["src"]["execution"]["thread_id"] != nil and (cache["src"]["execution"]["thread_id"] != nil)'
-          - 'set(body["winlog"]["activity_id"], cache["src"]["correlation"]["activity_id"]) where cache["src"]["correlation"]["activity_id"] != nil and (cache["src"]["correlation"]["activity_id"] != nil)'
-          - 'set(body["winlog"]["related_activity_id"], cache["src"]["correlation"]["related_activity_id"]) where cache["src"]["correlation"]["related_activity_id"] != nil and (cache["src"]["correlation"]["related_activity_id"] != nil)'
-          - 'set(body["winlog"]["user"]["identifier"], cache["src"]["security"]["user_id"]) where cache["src"]["security"]["user_id"] != nil and (cache["src"]["security"]["user_id"] != nil)'
-          - 'set(body["winlog"]["version"], Int(cache["src"]["version"])) where cache["src"]["version"] != nil and (cache["src"]["version"] != nil and cache["src"]["version"] != "")'
-          - 'set(body["winlog"]["time_created"], cache["src"]["system_time"]) where cache["src"]["system_time"] != nil'
-          - 'set(body["winlog"]["opcode"], cache["src"]["opcode"]) where cache["src"]["opcode"] != nil and (cache["src"]["opcode"] != nil and cache["src"]["opcode"] != "")'
-          - 'set(body["winlog"]["opcode"], cache["src"]["rendering_info"]["opcode"]) where cache["src"]["rendering_info"]["opcode"] != nil and (cache["src"]["rendering_info"]["opcode"] != nil and cache["src"]["rendering_info"]["opcode"] != "")'
-          - 'set(body["winlog"]["keywords"], cache["src"]["keywords"]) where cache["src"]["keywords"] != nil and (IsString(cache["src"]["keywords"]) and cache["src"]["keywords"] != "" and not IsMatch(cache["src"]["keywords"], "^0x"))'
-          - 'set(body["winlog"]["keywords"], cache["src"]["rendering_info"]["keywords"]) where cache["src"]["rendering_info"]["keywords"] != nil and (IsString(cache["src"]["rendering_info"]["keywords"]) and cache["src"]["rendering_info"]["keywords"] != "")'
-          - 'set(body["winlog"]["keywords"], cache["src"]["rendering_info"]["keywords"]) where cache["src"]["rendering_info"]["keywords"] != nil and (IsList(cache["src"]["rendering_info"]["keywords"]) and Len(cache["src"]["rendering_info"]["keywords"]) > 0)'
-          - 'set(body["winlog"]["level"], ToLowerCase(cache["src"]["level"])) where cache["src"]["level"] != nil and (cache["src"]["level"] != nil and cache["src"]["level"] != "")'
-          - 'set(body["winlog"]["level"], ToLowerCase(cache["src"]["rendering_info"]["level"])) where cache["src"]["rendering_info"]["level"] != nil and (cache["src"]["rendering_info"]["level"] != nil and cache["src"]["rendering_info"]["level"] != "")'
-          - 'set(body["winlog"]["level"], "critical") where body["winlog"]["level"] == "1"'
-          - 'set(body["winlog"]["level"], "error") where body["winlog"]["level"] == "2"'
-          - 'set(body["winlog"]["level"], "warning") where body["winlog"]["level"] == "3"'
-          - 'set(body["winlog"]["level"], "information") where body["winlog"]["level"] == "4" or body["winlog"]["level"] == "0"'
-          - 'set(body["winlog"]["level"], "verbose") where body["winlog"]["level"] == "5"'
-          - 'set(body["winlog"]["event_data"], cache["src"]["event_data"]) where cache["src"]["event_data"] != nil and (cache["src"]["event_data"] != nil)'
-          - 'set(body["winlog"]["user_data"], cache["src"]["user_data"]) where cache["src"]["user_data"] != nil and (cache["src"]["user_data"] != nil)'
-          - 'set(body["event"]["kind"], "event")'
-          - 'set(body["event"]["module"], "windows")'
-          - 'set(body["event"]["code"], body["winlog"]["event_id"]) where body["winlog"]["event_id"] != nil'
-          - 'set(body["event"]["provider"], body["winlog"]["provider_name"]) where body["winlog"]["provider_name"] != nil'
-          - 'set(body["event"]["action"], "logged-in") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4624")'
-          - 'set(body["event"]["action"], "logon-failed") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4625")'
-          - 'set(body["event"]["action"], "logged-out") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4634" or body["event"]["code"] == "4647")'
-          - 'set(body["event"]["action"], "logged-in-explicit") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4648")'
-          - 'set(body["event"]["action"], "logged-in-special") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4672")'
-          - 'set(body["event"]["action"], "created-process") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4688")'
-          - 'set(body["event"]["action"], "exited-process") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4689")'
-          - 'set(body["event"]["action"], "added-user-account") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4720")'
-          - 'set(body["event"]["action"], "modified-user-account") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4738")'
-          - 'set(body["event"]["action"], "deleted-user-account") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4726")'
-          - 'set(body["event"]["action"], "added-member-to-group") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4732" or body["event"]["code"] == "4728")'
-          - 'set(body["event"]["action"], "removed-member-from-group") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4733" or body["event"]["code"] == "4729")'
-          - 'set(body["event"]["action"], "locked-out-user-account") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4740")'
-          - 'set(body["event"]["action"], "group-membership-enumerated") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4798")'
-          - 'set(body["event"]["action"], "user-member-enumerated") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4799")'
-          - 'set(body["event"]["action"], "audit-log-cleared") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "1102")'
-          - 'set(body["event"]["action"], "changed-audit-config") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4719" or body["event"]["code"] == "4907")'
-          - 'set(body["event"]["action"], "credential-manager-read") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "5379")'
-          - 'set(body["event"]["action"], "system-time-changed") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4616")'
-          - 'set(body["event"]["action"], "password-hash-check") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4797")'
-          - 'set(body["event"]["action"], "key-file-operation") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "5058")'
-          - 'set(body["event"]["action"], "cryptographic-operation") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "5061")'
-          - 'set(body["event"]["action"], "credential-manager-read") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "5382")'
-          - 'set(body["event"]["outcome"], "success") where body["winlog"]["channel"] == "Security" and IsMatch(String(body["winlog"]["keywords"]), "Audit Success")'
-          - 'set(body["event"]["outcome"], "failure") where body["winlog"]["channel"] == "Security" and IsMatch(String(body["winlog"]["keywords"]), "Audit Failure")'
-          - 'set(body["event"]["outcome"], "failure") where IsMatch(body["event"]["code"], "^(4625|4771|4777)$") and body["winlog"]["channel"] == "Security"'
-          - 'set(severity_text, body["winlog"]["level"]) where body["winlog"]["level"] != nil and (body["winlog"]["level"] != nil)'
-          - 'set(body["ecs"]["version"], "8.17.0")'
-          - 'set(body["event"]["category"], "authentication") where body["winlog"]["channel"] == "Security" and (IsMatch(body["event"]["code"], "^(4624|4625|4634|4647|4648|4672)$"))'
-          - 'set(body["user"]["name"], cache["src"]["event_data"]["TargetUserName"]) where cache["src"]["event_data"]["TargetUserName"] != nil and (body["winlog"]["channel"] == "Security" and (IsMatch(body["event"]["code"], "^(4624|4625|4634|4647|4648)$")))'
-          - 'set(body["user"]["domain"], cache["src"]["event_data"]["TargetDomainName"]) where cache["src"]["event_data"]["TargetDomainName"] != nil and (body["winlog"]["channel"] == "Security" and (IsMatch(body["event"]["code"], "^(4624|4625|4634|4647|4648)$")))'
-          - 'set(body["user"]["id"], cache["src"]["event_data"]["TargetUserSid"]) where cache["src"]["event_data"]["TargetUserSid"] != nil and (body["winlog"]["channel"] == "Security" and (IsMatch(body["event"]["code"], "^(4624|4625|4634|4647)$")))'
-          - 'set(body["user"]["name"], cache["src"]["event_data"]["SubjectUserName"]) where cache["src"]["event_data"]["SubjectUserName"] != nil and (body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4672"))'
-          - 'set(body["user"]["domain"], cache["src"]["event_data"]["SubjectDomainName"]) where cache["src"]["event_data"]["SubjectDomainName"] != nil and (body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4672"))'
-          - 'set(body["user"]["id"], cache["src"]["event_data"]["SubjectUserSid"]) where cache["src"]["event_data"]["SubjectUserSid"] != nil and (body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4672"))'
-          - 'set(body["winlog"]["logon"]["type"], cache["src"]["event_data"]["LogonType"]) where cache["src"]["event_data"]["LogonType"] != nil and (cache["src"]["event_data"]["LogonType"] != nil)'
-          - 'set(body["winlog"]["logon"]["id"], cache["src"]["event_data"]["TargetLogonId"]) where cache["src"]["event_data"]["TargetLogonId"] != nil and (cache["src"]["event_data"]["TargetLogonId"] != nil)'
-          - 'set(body["source"]["ip"], cache["src"]["event_data"]["IpAddress"]) where cache["src"]["event_data"]["IpAddress"] != nil and (cache["src"]["event_data"]["IpAddress"] != nil and IsMatch(cache["src"]["event_data"]["IpAddress"], "^[0-9a-fA-F:.]+$") and cache["src"]["event_data"]["IpAddress"] != "::1" and cache["src"]["event_data"]["IpAddress"] != "127.0.0.1")'
-          - 'set(body["source"]["port"], Int(cache["src"]["event_data"]["IpPort"])) where cache["src"]["event_data"]["IpPort"] != nil and (cache["src"]["event_data"]["IpPort"] != nil and IsMatch(cache["src"]["event_data"]["IpPort"], "^[0-9]+$") and cache["src"]["event_data"]["IpPort"] != "0")'
-          - 'set(body["source"]["domain"], cache["src"]["event_data"]["WorkstationName"]) where cache["src"]["event_data"]["WorkstationName"] != nil and (cache["src"]["event_data"]["WorkstationName"] != nil and cache["src"]["event_data"]["WorkstationName"] != "-")'
-          - 'set(body["process"]["executable"], cache["src"]["event_data"]["ProcessName"]) where cache["src"]["event_data"]["ProcessName"] != nil and (body["winlog"]["channel"] == "Security" and (IsMatch(body["event"]["code"], "^(4624|4625|4648)$") and cache["src"]["event_data"]["ProcessName"] != "-"))'
-          - 'set(body["event"]["category"], "process") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4688")'
-          - 'set(body["event"]["type"], "start") where body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4688")'
-          - 'set(body["process"]["executable"], cache["src"]["event_data"]["NewProcessName"]) where cache["src"]["event_data"]["NewProcessName"] != nil and (body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4688"))'
-          - 'set(body["process"]["command_line"], cache["src"]["event_data"]["CommandLine"]) where cache["src"]["event_data"]["CommandLine"] != nil and (body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4688" and cache["src"]["event_data"]["CommandLine"] != ""))'
-          - 'set(body["process"]["parent"]["executable"], cache["src"]["event_data"]["ParentProcessName"]) where cache["src"]["event_data"]["ParentProcessName"] != nil and (body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4688"))'
-          - 'set(body["user"]["name"], cache["src"]["event_data"]["SubjectUserName"]) where cache["src"]["event_data"]["SubjectUserName"] != nil and (body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4688"))'
-          - 'set(body["user"]["domain"], cache["src"]["event_data"]["SubjectDomainName"]) where cache["src"]["event_data"]["SubjectDomainName"] != nil and (body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4688"))'
-          - 'set(body["user"]["id"], cache["src"]["event_data"]["SubjectUserSid"]) where cache["src"]["event_data"]["SubjectUserSid"] != nil and (body["winlog"]["channel"] == "Security" and (body["event"]["code"] == "4688"))'
-          - 'set(body["message"], cache["src"]["rendering_info"]["message"]) where cache["src"]["rendering_info"]["message"] != nil'
-          - 'set(body["message"], cache["src"]["message"]) where body["message"] == nil and cache["src"]["message"] != nil'
-          - 'set(body["log"]["level"], body["winlog"]["level"]) where body["winlog"]["level"] != nil'
-          - 'set(body["@timestamp"], cache["src"]["system_time"]) where cache["src"]["system_time"] != nil'
-          - 'set(body["event"]["created"], FormatTime(observed_time, "%Y-%m-%dT%H:%M:%SZ"))'
-          - 'set(body["host"]["name"], resource.attributes["host.name"]) where resource.attributes["host.name"] != nil'
-          - 'set(body["agent"]["type"], resource.attributes["agent.type"]) where resource.attributes["agent.type"] != nil'
-          - 'set(body["agent"]["name"], resource.attributes["agent.name"]) where resource.attributes["agent.name"] != nil'
-          - 'set(body["agent"]["id"], resource.attributes["agent.id"]) where resource.attributes["agent.id"] != nil'
-          - 'set(body["agent"]["version"], resource.attributes["agent.version"]) where resource.attributes["agent.version"] != nil'
-          - 'set(body["data_stream"]["type"], "logs")'
-          - 'set(body["data_stream"]["dataset"], "${env:GW_DATASET}")'
-          - 'set(body["data_stream"]["namespace"], "default")'
-          - 'set(body["event"]["dataset"], "${env:GW_DATASET}")'
-          - 'set(body["labels"]["otel_gateway"], "${env:GW_NAME}")'
-          - 'set(body["tags"], Split(attributes["tags"], ",")) where attributes["tags"] != nil'
-          - 'set(body["tags"], Split(resource.attributes["tags"], ",")) where body["tags"] == nil and resource.attributes["tags"] != nil'
-          - 'set(body["labels"]["environment"], attributes["environment"]) where attributes["environment"] != nil'
-          - 'set(body["labels"]["environment"], resource.attributes["environment"]) where body["labels"]["environment"] == nil and resource.attributes["environment"] != nil'
-          - 'set(body["snr"], attributes["snr"]) where attributes["snr"] != nil'
-          - 'delete_matching_keys(attributes, ".*")'
-```
-
-### 7.7 Générateur — `otel-gateway/gen-transform.py`
-
-```python
-#!/usr/bin/env python3
-"""Génère otel-gateway/gw-transform-winlogbeat.yaml (processeur transform/winlogbeat des gateways) à partir de la
-transformation OTTL du lab (otel-opamp/otelcol-contrib-windows.yaml, transform/winlog, contexte log).
-
-Différences avec la version « agent » du lab :
-  - le document Winlogbeat est construit dans le body, en map IMBRIQUÉE (body["winlog"]["channel"]), et non
-    en attributs à noms pointés : l'exportateur kafka (encoding raw) ne garde que le body, et Logstash
-    reçoit directement des champs imbriqués (pas de de_dot) ;
-  - le body d'origine (sortie du récepteur windows_event_log) est lu depuis cache["src"] ;
-  - chaque instruction qui copie une valeur est protégée par « valeur != nil » : sinon OTTL crée un champ vide ;
-  - agent.* et host.name viennent des attributs de ressource posés par l'agent (identité du poste émetteur) ;
-  - data_stream.* posé ici : Logstash n'a plus qu'à transmettre (data_stream_auto_routing).
-
-Usage : python3 otel-gateway/gen-transform.py > otel-gateway/gw-transform-winlogbeat.yaml
-"""
-import re
-import sys
-from pathlib import Path
-
-LAB = Path(__file__).resolve().parent.parent
-src = (LAB / "otel-opamp/otelcol-contrib-windows.yaml").read_text().splitlines()
-
-# Instructions du contexte log de transform/winlog
-start = next(i for i, l in enumerate(src) if l.strip() == "- context: log")
-stmts = []
-for l in src[start + 2:]:
-    if not l.startswith("      - "):
-        break
-    stmts.append(l[len("      - "):])
-
-PATH = re.compile(r'(?:cache\["src"\]|body)(?:\["[^"]+"\])+')
-
-
-def attr_to_body(m):
-    return "body" + "".join(f'["{k}"]' for k in m.group(1).split("."))
-
-
-def convert(s):
-    s = s.replace('body[', 'cache["src"][')                       # body source -> cache["src"]
-    s = re.sub(r'attributes\["([^"]+)"\]', attr_to_body, s)       # attributs pointés -> body imbriqué
-    return s
-
-
-out = [
-    'set(cache["src"], body)',
-    'set(body, {})',
-]
-for s in stmts:
-    if s.startswith('set(attributes["agent.') or s.startswith('set(attributes["event.dataset"]'):
-        continue                                                   # posés plus bas (ressource / data_stream)
-    if s.startswith('set(body, '):
-        continue                                                   # message : traité plus bas
-    c = convert(s)
-    m = re.match(r'set\((.+?), (.+?)\)( where (.+))?$', c)
-    target, value, cond = m.group(1), m.group(2), m.group(4)
-    p = PATH.search(value)
-    if p:                                                          # valeur lue dans l'événement : jamais nil
-        guard = f"{p.group(0)} != nil"
-        cond = guard if not cond else f"{guard} and ({cond})"
-    out.append(f"set({target}, {value})" + (f" where {cond}" if cond else ""))
-
-out += [
-    # message : texte rendu par Windows (rendering_info.message), sinon message brut
-    'set(body["message"], cache["src"]["rendering_info"]["message"]) where cache["src"]["rendering_info"]["message"] != nil',
-    'set(body["message"], cache["src"]["message"]) where body["message"] == nil and cache["src"]["message"] != nil',
-    'set(body["log"]["level"], body["winlog"]["level"]) where body["winlog"]["level"] != nil',
-    # @timestamp = TimeCreated de l'événement, comme Winlogbeat (ISO 8601, 7 décimales, lu par le codec json de Logstash)
-    'set(body["@timestamp"], cache["src"]["system_time"]) where cache["src"]["system_time"] != nil',
-    'set(body["event"]["created"], FormatTime(observed_time, "%Y-%m-%dT%H:%M:%SZ"))',
-    # identité de l'agent émetteur : attributs de ressource posés par l'agent
-    'set(body["host"]["name"], resource.attributes["host.name"]) where resource.attributes["host.name"] != nil',
-    'set(body["agent"]["type"], resource.attributes["agent.type"]) where resource.attributes["agent.type"] != nil',
-    'set(body["agent"]["name"], resource.attributes["agent.name"]) where resource.attributes["agent.name"] != nil',
-    'set(body["agent"]["id"], resource.attributes["agent.id"]) where resource.attributes["agent.id"] != nil',
-    'set(body["agent"]["version"], resource.attributes["agent.version"]) where resource.attributes["agent.version"] != nil',
-    # destination : Logstash route sur data_stream.* (pool1-elasticsearch_out, data_stream_auto_routing)
-    'set(body["data_stream"]["type"], "logs")',
-    'set(body["data_stream"]["dataset"], "${env:GW_DATASET}")',
-    'set(body["data_stream"]["namespace"], "default")',
-    'set(body["event"]["dataset"], "${env:GW_DATASET}")',
-    # trace de la gateway qui a traité l'événement
-    'set(body["labels"]["otel_gateway"], "${env:GW_NAME}")',
-    # champs ajoutés par l'agent (configotel-win-modif.yml, processeurs attributes et transform/snr), recopiés
-    # dans le document avant la suppression des attributs ; absents des autres agents -> rien n'est écrit
-    'set(body["tags"], Split(attributes["tags"], ",")) where attributes["tags"] != nil',
-    'set(body["tags"], Split(resource.attributes["tags"], ",")) where body["tags"] == nil and resource.attributes["tags"] != nil',
-    'set(body["labels"]["environment"], attributes["environment"]) where attributes["environment"] != nil',
-    'set(body["labels"]["environment"], resource.attributes["environment"]) where body["labels"]["environment"] == nil and resource.attributes["environment"] != nil',
-    'set(body["snr"], attributes["snr"]) where attributes["snr"] != nil',
-    # rien d'autre ne part : l'exportateur kafka raw ignore les attributs, otlp_http les enverrait pour rien
-    'delete_matching_keys(attributes, ".*")',
-]
-
-w = sys.stdout.write
-w("# GÉNÉRÉ par otel-gateway/gen-transform.py depuis otel-opamp/otelcol-contrib-windows.yaml : ne pas modifier à la main.\n")
-w("# Document Winlogbeat imbriqué dans le body (voir l'en-tête du générateur).\n")
-w("processors:\n  transform/winlogbeat:\n    error_mode: ignore\n    log_statements:\n      - context: log\n        statements:\n")
-for s in out:
-    w("          - " + s.replace("'", "''").join(["'", "'"]) + "\n")
-```
-
-### 7.8 Capture des lots des agents — `otel-gateway/gw-a-capture.yaml`
-
-Ajoutée à gw-a hors test de charge : copie sur disque des lots reçus des agents, tels quels (source de `replay.py`).
-
-```yaml
-# Ajouté à gw-a par run-gateways.sh, SAUF en test de charge (GW_DATASET_SUFFIX) : capture des lots reçus des agents,
-# tels quels (avant transformation), pour les rejouer ensuite (otel-gateway/replay.py).
 exporters:
-  file/capture:
-    path: /opt/otelcol-gw/capture/agent-batches.jsonl
-    format: json
-    rotation:
-      max_megabytes: 200
-      max_backups: 3
+  kafka:
+    brokers: ["kafka-lab.orb.local:9092"]   # lab : PLAINTEXT ; production : SASL_SSL (SCRAM), 1 compte producteur
+    logs:
+      topic: windows-eventlog
+      encoding: raw                         # n'envoie que le body (map -> JSON), 1 message par événement
+      # Essais du 2026-12-07 (abandonnés) :
+      #   - otlp_json sans transform/passthrough : 1 message = 1 enveloppe OTLP (un lot) -> 1 document Elasticsearch par lot ;
+      #   - raw sans transform/passthrough : body seul -> 100 % des documents refusés (alias « message » du modèle .otel).
+    producer:
+      compression: zstd
+      required_acks: -1                     # tous les réplicas
+      max_message_bytes: 1000000
+    sending_queue:
+      enabled: true
+      queue_size: 20000
+    retry_on_failure:
+      enabled: true
+
 service:
+  extensions: [bearertokenauth/agents, health_check]
   pipelines:
-    logs/capture:
+    logs:
       receivers: [otlp]
-      exporters: [file/capture]
+      processors: [memory_limiter, transform/passthrough, batch/kafka]
+      exporters: [kafka]
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
 ```
 
-### 7.9 Déploiement des gateways — `otel-gateway/run-gateways.sh`
+### 7.3 Déploiement de la gateway — `otel-gateway/run-gateway.sh`
 
 ```bash
 #!/bin/bash
-# Test des architectures A (agent → gateway → Kafka ← Logstash) et B (agent → gateway → Logstash) :
-# déploie et (re)lance les deux gateways OTel Contrib sur la machine OrbStack otel-gateway.
+# Gateway OTel Contrib (architecture retenue : agent → gateway → Kafka ← Logstash) sur la machine OrbStack otel-gateway.
+# Configuration en UN fichier : otel-gateway/gateway.yaml.
 #
-#   ./otel-gateway/run-gateways.sh            # copie les configurations, valide, relance gw-a et gw-b
-#   ./otel-gateway/run-gateways.sh stop       # arrête les deux gateways
+#   ./otel-gateway/run-gateway.sh          # copie la configuration, valide, (re)lance l'unité otelcol-gateway
+#   ./otel-gateway/run-gateway.sh stop     # arrête la gateway
 #
 # Prérequis (une fois) :
 #   - /opt/otelcol-gw/bin/otelcol-contrib (0.166.0, linux arm64) ;
-#   - /etc/otelcol-gw/certs/otel-gateway.{crt,key} : certificat serveur signé par la CA du lab
-#     (elasticsearch-certutil, DNS otel-gateway.orb.local + IP) ;
+#   - /etc/otelcol-gw/certs/otel-gateway.{crt,key} : certificat serveur signé par la CA du lab ;
 #   - OTEL_GW_TOKEN dans .env : jeton bearer des agents (créé une fois, jamais affiché).
-# Unités systemd TRANSITOIRES (systemd-run) : elles ne survivent pas à un redémarrage de la machine (test).
-# GW_MODE=passthrough : relais, l'événement de l'agent est transmis tel quel (gw-transform-passthrough.yaml) ;
-#   défaut winlogbeat : document Winlogbeat construit par la gateway (gw-transform-winlogbeat.yaml, généré).
-# GOMAXPROCS=2 : chaque gateway est limitée à 2 cœurs, pour mesurer une capacité par vCPU.
-# La gateway soc-lab (service otelcol-contrib, port 4317) doit être arrêtée : même port que gw-a.
+# Unité systemd TRANSITOIRE (systemd-run) : elle ne survit pas à un redémarrage de la machine (lab).
+# Remplace run-gateways.sh (test A/B) : arrête aussi les anciennes unités otelcol-gw-a et otelcol-gw-b.
+# La gateway soc-lab (service otelcol-contrib, port 4317) doit être arrêtée : même port.
 set -euo pipefail
 LAB_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ORB="$(command -v orb || echo "$HOME/.orbstack/bin/orb")"
 M=otel-gateway
+U=otelcol-gateway
 r() { "$ORB" -m "$M" -u root "$@"; }
 
+r systemctl stop otelcol-gw-a otelcol-gw-b 2>/dev/null || true     # anciennes gateways du test A/B
 if [ "${1:-}" = stop ]; then
-  r systemctl stop otelcol-gw-a otelcol-gw-b 2>/dev/null || true
-  echo "gateways arrêtées"; exit 0
+  r systemctl stop "$U" 2>/dev/null || true
+  echo "gateway arrêtée"; exit 0
 fi
 
 TOKEN=$(grep '^OTEL_GW_TOKEN=' "$LAB_DIR/.env" | cut -d= -f2-)
 [ -n "$TOKEN" ] || { echo "OTEL_GW_TOKEN absent de .env" >&2; exit 1; }
-
 r systemctl is-active -q otelcol-contrib && { echo "La gateway soc-lab (otelcol-contrib) tourne : port 4317 pris." >&2; exit 1; }
 
-echo "==> Configurations"
-python3 "$LAB_DIR/otel-gateway/gen-transform.py" > "$LAB_DIR/otel-gateway/gw-transform-winlogbeat.yaml"
-TRANSFORM=gw-transform-winlogbeat.yaml; PROC=transform/winlogbeat
-[ "${GW_MODE:-winlogbeat}" = passthrough ] && { TRANSFORM=gw-transform-passthrough.yaml; PROC=transform/passthrough; }
-echo "    mode ${GW_MODE:-winlogbeat} : $TRANSFORM ($PROC)"
-r sh -c "cat > /etc/otelcol-gw/gw-transform-active.yaml" < "$LAB_DIR/otel-gateway/$TRANSFORM"
-for f in gw-transform-snr.yaml gw-a-kafka.yaml gw-a-capture.yaml gw-b-logstash.yaml; do
-  r sh -c "cat > /etc/otelcol-gw/$f" < "$LAB_DIR/otel-gateway/$f"
-done
-# Fichiers d'environnement (mode 600) : le jeton passe par l'entrée standard, jamais en argument
-# GW_DATASET_SUFFIX (ex. _load) : data streams séparés pour le test de charge (otel-gateway/replay.py)
-SUF="${GW_DATASET_SUFFIX:-}"
-printf 'GW_TOKEN=%s\nGW_NAME=otel-gateway-a\nGW_DATASET=windows.gw_kafka%s\nGW_DS_SUFFIX=_gw_kafka\nGW_TRANSFORM=%s\nGOMAXPROCS=2\n' "$TOKEN" "$SUF" "$PROC" |
-  r sh -c 'umask 077; cat > /etc/otelcol-gw/gw-a.env'
-printf 'GW_TOKEN=%s\nGW_NAME=otel-gateway-b\nGW_DATASET=windows.gw_logstash%s\nGW_DS_SUFFIX=_gw_logstash\nGW_TRANSFORM=%s\nGOMAXPROCS=2\n' "$TOKEN" "$SUF" "$PROC" |
-  r sh -c 'umask 077; cat > /etc/otelcol-gw/gw-b.env'
-
-# Capture des lots des agents (gw-a) sauf en test de charge
-CAP=""; [ -n "$SUF" ] || CAP="--config /etc/otelcol-gw/gw-a-capture.yaml"
-extra() { [ "$1" = a-kafka ] && echo "$CAP"; true; }
+echo "==> Configuration"
+r sh -c "cat > /etc/otelcol-gw/gateway.yaml" < "$LAB_DIR/otel-gateway/gateway.yaml"
+# Environnement (mode 600) : le jeton passe par l'entrée standard, jamais en argument
+printf 'GW_TOKEN=%s\nGW_NAME=otel-gateway\nGW_DATASET=windows.gw_kafka\nGW_DS_SUFFIX=_gw_kafka\nGOMAXPROCS=2\n' "$TOKEN" |
+  r sh -c 'umask 077; cat > /etc/otelcol-gw/gateway.env'
 
 echo "==> Validation"
-for g in a-kafka b-logstash; do
-  r sh -c "set -a; . /etc/otelcol-gw/gw-${g%%-*}.env; /opt/otelcol-gw/bin/otelcol-contrib validate \
-    --config /etc/otelcol-gw/gw-transform-active.yaml --config /etc/otelcol-gw/gw-transform-snr.yaml --config /etc/otelcol-gw/gw-$g.yaml $(extra $g)" && echo "    gw-$g : valide"
-done
+r sh -c "set -a; . /etc/otelcol-gw/gateway.env; /opt/otelcol-gw/bin/otelcol-contrib validate --config /etc/otelcol-gw/gateway.yaml" \
+  && echo "    gateway.yaml : valide"
 
 echo "==> Démarrage"
-for g in a-kafka b-logstash; do
-  u=otelcol-gw-${g%%-*}
-  r systemctl stop "$u" 2>/dev/null || true
-  r systemctl reset-failed "$u" 2>/dev/null || true
-  r systemd-run --unit="$u" --property=EnvironmentFile="/etc/otelcol-gw/gw-${g%%-*}.env" \
-    --property=MemoryMax=2G /opt/otelcol-gw/bin/otelcol-contrib \
-    --config /etc/otelcol-gw/gw-transform-active.yaml --config /etc/otelcol-gw/gw-transform-snr.yaml --config "/etc/otelcol-gw/gw-$g.yaml" $(extra $g) >/dev/null
-done
+r systemctl stop "$U" 2>/dev/null || true
+r systemctl reset-failed "$U" 2>/dev/null || true
+r systemd-run --unit="$U" --property=EnvironmentFile=/etc/otelcol-gw/gateway.env --property=MemoryMax=2G \
+  /opt/otelcol-gw/bin/otelcol-contrib --config /etc/otelcol-gw/gateway.yaml >/dev/null
 sleep 5
-for u in otelcol-gw-a otelcol-gw-b; do printf '    %s : %s\n' "$u" "$(r systemctl is-active "$u")"; done
-r ss -ltn | awk '$4 ~ /:(4317|4318|5317|5318|8888|8889)$/ {print "    écoute " $4}'
+printf '    %s : %s\n' "$U" "$(r systemctl is-active "$U")"
+for u in otelcol-gw-a otelcol-gw-b; do printf '    %s : %s\n' "$u" "$(r systemctl is-active "$u" 2>/dev/null || true)"; done
+r ss -ltn | awk '$4 ~ /:(4317|4318|5317|5318|8888)$/ {print "    écoute " $4}'
 ```
 
-### 7.10 Logstash, chemin A — `logstash/pipelines/pool1-gw_kafka_in.conf`
+### 7.4 Logstash — `logstash/pipelines/pool1-gw_kafka_in.conf`
 
-Réglages : par défaut (`pipeline.workers` 2, `queue.type` memory). Le bloc `if ![data_stream]` (marqué TEST) date de l'essai sans `transform/passthrough` ; il est sans effet tant que les messages portent `data_stream`.
+Réglages par défaut (`pipeline.workers` 2, `queue.type` memory). Le bloc `if ![data_stream]` traite les messages bruts (voir 3.4) ; sans effet sur les messages complets, qui portent déjà `data_stream`.
 
 ```ruby
-# Pipeline _IN du pool1 — test de l'architecture A : agent OTel Contrib → gateway OTel → Kafka ← Logstash.
-# Topic windows-eventlog (conteneur kafka-lab), 1 message = 1 événement JSON déjà au format Winlogbeat, construit
-# par la gateway (otel-gateway/gw-transform-winlogbeat.yaml), data_stream.* compris -> logs-windows.gw_kafka-default.
+# Pipeline _IN du pool1 — architecture retenue : agent OTel Contrib → gateway OTel → Kafka ← Logstash → Elasticsearch.
+# Topic windows-eventlog (conteneur kafka-lab, consultable dans Redpanda Console http://localhost:8080) :
+# 1 message = 1 événement JSON préparé par la gateway (otel-gateway/gateway.yaml, transform/passthrough) :
+# @timestamp, body.structured, attributes (dont snr, calculé par l'agent), resource.attributes, data_stream.*
+# -> logs-windowseventlogreceiver_gw_kafka.otel-default.
 # Logstash ne transforme rien : lecture (codec json, qui lit aussi @timestamp), deux champs de traçabilité, envoi.
 # Groupe de consommateurs commun à logstash-1 et logstash-2 : les 6 partitions sont réparties entre les deux nœuds.
 # Lab : PLAINTEXT. Production : SASL_SSL (SCRAM), 1 compte consommateur.
@@ -1657,14 +2317,24 @@ input {
 }
 
 filter {
-  # TEST 2026-12-04 (gateway A sans transform/passthrough) : le message n'a plus de data_stream.* -> destination par
-  #   défaut = data stream de la vue « gateway A », au lieu de logs-generic-default. Sans effet quand data_stream existe.
+  # Message BRUT (gateway en encodage raw SANS transform/passthrough) : le message n'est que l'événement Windows décodé
+  # par le récepteur (channel, computer, event_data, message, system_time…), sans data_stream ni @timestamp.
+  # Il ne peut pas aller dans le data stream .otel : son modèle d'index fait de « message » un alias de body.text, et
+  # Elasticsearch refuse alors 100 % des documents (« Cannot write to a field alias [message] », failure store).
+  # -> data stream SANS .otel (modèle logs-*-* standard) et date de l'événement (TimeCreated) au lieu de l'heure de lecture.
+  # Sans effet sur les messages complets (transform/passthrough), qui portent déjà data_stream et @timestamp.
   if ![data_stream] {
+    date {
+      id     => "gw_kafka_raw_date"
+      match  => ["system_time", "ISO8601"]
+      target => "@timestamp"
+    }
     mutate {
       add_field => {
         "[data_stream][type]"      => "logs"
-        "[data_stream][dataset]"   => "windowseventlogreceiver_gw_kafka.otel"
+        "[data_stream][dataset]"   => "windows.gw_kafka_raw"
         "[data_stream][namespace]" => "default"
+        "[event][dataset]"         => "windows.gw_kafka_raw"
       }
     }
   }
@@ -1686,102 +2356,7 @@ output {
 }
 ```
 
-### 7.11 Logstash, chemin B — `logstash/pipelines/pool1-gw_http_in.conf`
-
-Partie Ruby **en commentaire** depuis le 04/12 : un document par lot OTLP, dans `logs-windows.gw_http_raw-default`. Pour revenir à un document par événement : décommenter le Ruby et retirer le `mutate` qui fixe `data_stream`.
-
-```ruby
-# Pipeline _IN du pool1 — test de l'architecture B : agent OTel Contrib → gateway OTel → Logstash (sans Kafka).
-# La gateway (otel-gateway/gw-b-logstash.yaml) envoie en OTLP/HTTP JSON (Contrib n'a pas d'exportateur logstash,
-# Logstash n'a pas d'entrée OTLP) sur le port 5048. Une requête = un lot de 100 logRecords au plus ; le body de
-# chaque logRecord est DÉJÀ le document Winlogbeat (imbriqué, data_stream.* compris) -> logs-windows.gw_logstash-default.
-# Ce pipeline ne fait que déballer l'enveloppe OTLP : un événement par logRecord, créé à partir de son body.
-# Pas de filtre split (copie de l'enveloppe entière par élément : mémoire en n², cause de l'OOM du 2026-11-25).
-# Pas de TLS ni d'authentification sur 5048 (lab).
-input {
-  http {
-    id                 => "gw_http"
-    port               => 5048
-    max_content_length => 10485760     # 10 Mo : protège le tas (512 Mo dans le lab)
-  }
-}
-
-filter {
-  # 2026-12-04 : partie ruby COMMENTÉE à la demande — réception « telle quelle », comme le chemin Kafka.
-  #   Différence avec Kafka : la gateway B envoie une requête OTLP/HTTP par LOT. Sans le ruby, un événement Logstash =
-  #   une enveloppe OTLP entière (resourceLogs[].scopeLogs[].logRecords[], jusqu'à 100 événements Windows), avec les
-  #   champs ajoutés par l'entrée http (http.*, url.*, user_agent.*). L'enveloppe n'a pas de data_stream.* : elle est
-  #   envoyée dans un data stream dédié, logs-windows.gw_http_raw-default.
-  #   Pour revenir à un document par événement : décommenter le bloc ruby et retirer le mutate « data_stream » ci-dessous.
-  # ruby {
-  #   id   => "otlp_bodies"
-  #   init => '
-  #     def otlp_value(v)
-  #       return nil if v.nil?
-  #       if    v.key?("stringValue") then v["stringValue"]
-  #       elsif v.key?("intValue")    then v["intValue"].to_i
-  #       elsif v.key?("doubleValue") then v["doubleValue"].to_f
-  #       elsif v.key?("boolValue")   then v["boolValue"]
-  #       elsif v.key?("arrayValue")  then (v["arrayValue"]["values"] || []).map { |x| otlp_value(x) }
-  #       elsif v.key?("kvlistValue") then
-  #         h = {}
-  #         (v["kvlistValue"]["values"] || []).each { |kv| h[kv["key"]] = otlp_value(kv["value"]) }
-  #         h
-  #       elsif v.key?("bytesValue")  then v["bytesValue"]
-  #       else nil
-  #       end
-  #     end
-  #   '
-  #   code => '
-  #     (event.get("resourceLogs") || []).each do |rl|
-  #       (rl["scopeLogs"] || []).each do |sl|
-  #         (sl["logRecords"] || []).each do |lr|
-  #           doc = otlp_value(lr["body"])
-  #           next unless doc.is_a?(Hash)
-  #           new_event_block.call(LogStash::Event.new(doc))
-  #         end
-  #       end
-  #     end
-  #     event.cancel
-  #   '
-  # }
-
-  mutate {
-    replace => {
-      "[data_stream][type]"      => "logs"
-      "[data_stream][dataset]"   => "windows.gw_http_raw"
-      "[data_stream][namespace]" => "default"
-    }
-  }
-  mutate {
-    remove_field => ["@version", "[event][original]"]
-  }
-  mutate {
-    replace => {
-      "[pipeline][name]" => "pool1-gw_http_in"
-      "[logstash][pool]" => "${LS_POOL}"
-    }
-  }
-}
-
-output {
-  pipeline {
-    send_to => ["pool1-elasticsearch_out"]
-  }
-}
-```
-
-Réglages — `logstash/pipelines/pool1-gw_http_in.settings.json` (**indispensables** avec le Ruby, voir « Cas B : plantage mémoire de Logstash ») :
-
-```json
-{
-  "pipeline.workers": 1,
-  "pipeline.batch.size": 2,
-  "queue.type": "memory"
-}
-```
-
-### 7.12 Sortie Elasticsearch commune — `logstash/pipelines/per-pool/elasticsearch_out.conf` (existante, inchangée)
+### 7.5 Sortie Elasticsearch commune — `logstash/pipelines/per-pool/elasticsearch_out.conf`
 
 ```ruby
 # MODÈLE par pool : déployé en "<pool>-elasticsearch_out" pour chaque pool de LS_POOLS
@@ -1813,7 +2388,7 @@ output {
 }
 ```
 
-Réglages — `logstash/pipelines/per-pool/elasticsearch_out.settings.json` (file persistée : les événements déjà acceptés survivent à un plantage de Logstash) :
+Réglages (`elasticsearch_out.settings.json`, file persistée) :
 
 ```json
 {
@@ -1823,7 +2398,7 @@ Réglages — `logstash/pipelines/per-pool/elasticsearch_out.settings.json` (fil
 }
 ```
 
-### 7.13 Installation de l'agent sous SYSTEM — `windows/contrib-gw-setup-admin.ps1`
+### 7.6 Installation de l'agent — `windows/contrib-gw-setup-admin.ps1`
 
 ```powershell
 # Test des architectures A / B : agent OTel Collector Contrib sur win11-elk, sous SYSTEM (lecture de Security).
@@ -1832,7 +2407,7 @@ Réglages — `logstash/pipelines/per-pool/elasticsearch_out.settings.json` (fil
 #   powershell -ExecutionPolicy Bypass -File C:\elk\contrib-gw-setup-admin.ps1
 #
 # Prérequis (déposés depuis le Mac par windows/winrun.sh) :
-#   C:\elk\agent-contrib-windows.yaml   configuration de l'agent (otel-gateway/agent-contrib-windows.yaml)
+#   C:\elk\configotel-win-modif.yml    configuration de l'agent (windows/configotel-win-modif.yml)
 #   C:\elk\gw.token                     jeton bearer des gateways (supprimé de C:\elk après copie)
 #   C:\elk\proc-sampler.ps1             mesure des processus, qui reconnaît maintenant C:\otelcol-contrib\
 #   C:\otelcol-contrib\otelcol-contrib.exe et ca.crt (déjà installés)
@@ -1849,13 +2424,13 @@ $dir = 'C:\otelcol-contrib'
 $exe = "$dir\otelcol-contrib.exe"
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')) {
   throw "Lancer ce script dans un PowerShell « Exécuter en tant qu'administrateur »." }
-foreach ($f in 'C:\elk\agent-contrib-windows.yaml', 'C:\elk\gw.token', 'C:\elk\proc-sampler.ps1', $exe, "$dir\ca.crt") {
+foreach ($f in 'C:\elk\configotel-win-modif.yml', 'C:\elk\gw.token', 'C:\elk\proc-sampler.ps1', $exe, "$dir\ca.crt") {
   if (-not (Test-Path $f)) { throw "Fichier absent : $f" } }
 
 "==> 1. Configuration et jeton"
-& $exe validate --config 'C:\elk\agent-contrib-windows.yaml'
+& $exe validate --config 'C:\elk\configotel-win-modif.yml'
 if ($LASTEXITCODE -ne 0) { throw "Configuration invalide : rien n'a été modifié." }
-Copy-Item 'C:\elk\agent-contrib-windows.yaml' "$dir\agent-gw.yaml" -Force
+Copy-Item 'C:\elk\configotel-win-modif.yml' "$dir\agent-gw.yaml" -Force
 Copy-Item 'C:\elk\gw.token' "$dir\gw.token" -Force
 icacls "$dir\gw.token" /inheritance:r /grant:r 'SYSTEM:(R)' '*S-1-5-32-544:(F)' | Out-Null
 Remove-Item 'C:\elk\gw.token' -Force
@@ -1897,7 +2472,7 @@ Get-Content "$dir\agent-gw.log" -Tail 300 -ErrorAction SilentlyContinue | Select
 "Terminé."
 ```
 
-### 7.14 Changement de configuration de l'agent — `windows/contrib-gw-apply-admin.ps1`
+### 7.7 Changement de configuration de l'agent — `windows/contrib-gw-apply-admin.ps1`
 
 ```powershell
 # Remplace la configuration de l'agent OTel Contrib de win11-elk (tâche SYSTEM « otelcol-contrib-gw ») et le relance.
@@ -1964,118 +2539,43 @@ if ($ready.Count -eq 0) {
 "Terminé."
 ```
 
-### 7.15 Agent du premier test A/B (historique) — `otel-gateway/agent-contrib-windows.yaml`
+### 7.8 Exécution dans la VM — `windows/winrun.sh`
 
-```yaml
-# Agent OpenTelemetry Collector Contrib 0.166.0 sur win11-elk — test des architectures A et B.
-# Déployé dans C:\otelcol-contrib\agent-gw.yaml, tâche planifiée SYSTEM « otelcol-contrib-gw »
-# (windows/contrib-gw-setup-admin.ps1). SYSTEM : lecture du journal Security.
+```bash
+#!/bin/bash
+# Exécute un script PowerShell dans la VM Windows win11-elk via VMware Tools (vmrun, sans réseau) et
+# affiche sa sortie. Compte local « elk », mot de passe WIN_ELK_PASSWORD (.env).
 #
-# Rôle de l'agent (léger, configuration stable) : lire, résoudre les SID, poser l'identité du poste
-# (host.name, agent.*) en attributs de ressource, garder signet et file d'envoi sur disque, envoyer.
-# Le format Winlogbeat est construit par la gateway (otel-gateway/gw-transform-winlogbeat.yaml).
+#   ./windows/winrun.sh script.ps1 [fichier ...]      # fichiers copiés dans C:\elk\ avant l'exécution
+#   ./windows/winrun.sh - <<'EOF' ... EOF             # script sur l'entrée standard
 #
-# Pour le test, l'agent envoie les MÊMES événements aux deux gateways (comparaison champ à champ A / B / Winlogbeat) :
-#   otlp_grpc/gw_a -> otel-gateway:4317 -> Kafka          -> Logstash -> logs-windows.gw_kafka-default
-#   otlp_grpc/gw_b -> otel-gateway:5317 -> Logstash (http) ->            logs-windows.gw_logstash-default
-# En production, un agent n'a qu'un exportateur (la VIP des gateways).
-#
-# Sécurité : TLS côté serveur seulement (CA du lab), AUCUN certificat client ; jeton bearer lu dans
-# C:\otelcol-contrib\gw.token (lisible par SYSTEM et Administrateurs seulement).
-# La VM ne résout pas *.orb.local : adresse IP + server_name_override (nom du certificat).
-# agent.id : 57540d5f-35c7-4c70-8c73-9fb2f42dfe1a
-extensions:
-  file_storage/agent:
-    directory: C:\otelcol-contrib\storage-gw
-    create_directory: true
-  bearertokenauth/gw:
-    scheme: Bearer
-    filename: C:\otelcol-contrib\gw.token
+# La VM ne doit pas être chiffrée (sinon vmrun exige le mot de passe de chiffrement).
+set -euo pipefail
+LAB_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+VMX="${WIN_VMX:-$HOME/Virtual Machines.localized/win11-elk.vmwarevm/win11-elk.vmx}"
+R="/Applications/VMware Fusion.app/Contents/Library/vmrun"
+PW=$(grep '^WIN_ELK_PASSWORD=' "$LAB_DIR/.env" | cut -d= -f2-)
+g() { "$R" -T fusion -gu elk -gp "$PW" "$@"; }
 
-receivers:
-  windows_event_log/application:
-    channel: Application
-    start_at: beginning
-    storage: file_storage/agent
-    resolve_sids: { enabled: true }
-  windows_event_log/system:
-    channel: System
-    start_at: beginning
-    storage: file_storage/agent
-    resolve_sids: { enabled: true }
-  windows_event_log/powershell:
-    channel: Microsoft-Windows-PowerShell/Operational
-    start_at: beginning
-    storage: file_storage/agent
-    resolve_sids: { enabled: true }
-  windows_event_log/security:
-    channel: Security
-    start_at: beginning
-    storage: file_storage/agent
-    resolve_sids: { enabled: true }
+src="${1:?usage : $0 script.ps1|- [fichier ...]}"; shift
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+if [ "$src" = - ]; then cat > "$tmp/run.ps1"; else cp "$src" "$tmp/run.ps1"; fi
 
-processors:
-  resource/agent:
-    attributes:
-      - { key: host.name,     value: "${env:COMPUTERNAME}", action: upsert }
-      - { key: agent.type,    value: otelcol-contrib, action: upsert }
-      - { key: agent.name,    value: "${env:COMPUTERNAME}", action: upsert }
-      - { key: agent.id,      value: 57540d5f-35c7-4c70-8c73-9fb2f42dfe1a, action: upsert }
-      - { key: agent.version, value: 0.166.0, action: upsert }
-  transform/agent:
-    error_mode: ignore
-    log_statements:
-      - context: resource
-        statements:
-          - set(attributes["host.name"], ToLowerCase(attributes["host.name"]))
-  batch/agent:
-    send_batch_size: 500
-    send_batch_max_size: 1000
-    timeout: 2s
-
-exporters:
-  otlp_grpc/gw_a:
-    endpoint: 192.168.139.138:4317
-    tls: &tls
-      ca_file: C:\otelcol-contrib\ca.crt
-      server_name_override: otel-gateway.orb.local
-    auth: { authenticator: bearertokenauth/gw }
-    compression: zstd
-    sending_queue: { enabled: true, storage: file_storage/agent }
-    retry_on_failure: { enabled: true, max_elapsed_time: 0 }
-  otlp_grpc/gw_b:
-    endpoint: 192.168.139.138:5317
-    tls: *tls
-    auth: { authenticator: bearertokenauth/gw }
-    compression: zstd
-    sending_queue: { enabled: true, storage: file_storage/agent }
-    retry_on_failure: { enabled: true, max_elapsed_time: 0 }
-
-service:
-  extensions: [file_storage/agent, bearertokenauth/gw]
-  pipelines:
-    logs:
-      receivers:
-        - windows_event_log/application
-        - windows_event_log/system
-        - windows_event_log/powershell
-        - windows_event_log/security
-      processors: [resource/agent, transform/agent, batch/agent]
-      exporters: [otlp_grpc/gw_a, otlp_grpc/gw_b]
-  telemetry:
-    logs:
-      level: info
-    metrics:
-      level: basic
-      readers:
-        - pull:
-            exporter:
-              prometheus:
-                host: 127.0.0.1
-                port: 8899
+g createDirectoryInGuest "$VMX" 'C:\elk' >/dev/null 2>&1 || true
+for f in "$@"; do g copyFileFromHostToGuest "$VMX" "$f" "C:\\elk\\$(basename "$f")"; done
+g copyFileFromHostToGuest "$VMX" "$tmp/run.ps1" 'C:\elk\run.ps1'
+# Sortie redirigée dans un fichier (vmrun ne renvoie pas la sortie standard du programme invité)
+g runProgramInGuest "$VMX" -activeWindow 'C:\Windows\System32\cmd.exe' \
+  '/c powershell -NoProfile -ExecutionPolicy Bypass -File C:\elk\run.ps1 > C:\elk\run.out 2>&1' || true
+g copyFileFromGuestToHost "$VMX" 'C:\elk\run.out' "$tmp/run.out"
+# Encodage : UTF-16 si en-tête FF FE, sinon ANSI (Windows-1252)
+if [ "$(head -c2 "$tmp/run.out" | xxd -p)" = fffe ]; then iconv -f UTF-16LE -t UTF-8 "$tmp/run.out"
+else iconv -f CP1252 -t UTF-8 "$tmp/run.out"; fi | tr -d '\r'
 ```
 
-### 7.16 Test de charge — `otel-gateway/replay.py`
+### 7.9 Test de charge — `otel-gateway/replay.py`
+
+Rejoue des lots OTLP capturés (`/opt/otelcol-gw/capture/replay-source.jsonl`, 22 879 événements du 01/12) vers la gateway, en TLS avec le jeton.
 
 ```python
 #!/usr/bin/env python3
@@ -2159,524 +2659,7 @@ print(json.dumps({"port": a.port, "records_sent": stats["sent"], "records_refuse
                   "seconds": round(dt, 1), "records_per_sec": round(stats["sent"] / dt), "retries": stats["errors"]}))
 ```
 
-### 7.17 Comparaison des champs — `otel-gateway/compare-fields.py`
-
-```python
-#!/usr/bin/env python3
-"""Compare champ par champ deux data streams sur les mêmes événements Windows (clé : winlog.channel + winlog.record_id).
-
-  python3 otel-gateway/compare-fields.py logs-windows.gw_kafka-default logs-windows.gw_logstash-default
-  python3 otel-gateway/compare-fields.py logs-windows.gw_kafka-default logs-windows.winlogbeat-default
-
-Pour chaque champ (chemin aplati) : présent seulement d'un côté, ou présent des deux côtés avec des valeurs
-différentes. Les champs propres au transport (data_stream, pipeline.name, labels.otel_gateway…) sont listés à part.
-Mot de passe elastic lu dans .env (jamais affiché).
-"""
-import base64
-import json
-import ssl
-import sys
-import urllib.request
-from collections import Counter
-from pathlib import Path
-
-LAB = Path(__file__).resolve().parent.parent
-PW = next(l.split("=", 1)[1].strip() for l in open(LAB / ".env") if l.startswith("ELASTIC_PASSWORD="))
-AUTH = "Basic " + base64.b64encode(f"elastic:{PW}".encode()).decode()
-CTX = ssl.create_default_context(cafile=str(LAB / "certs/ca.crt"))
-TRANSPORT = ("data_stream.", "event.dataset", "pipeline.name", "labels.otel_gateway", "logstash.pool", "@version",
-             "agent.", "event.created", "event.ingested", "input.type", "ecs.version", "labels.inventory_hostname")
-
-
-def es(path, body=None):
-    req = urllib.request.Request("https://localhost:9200" + path, method="POST" if body else "GET",
-                                 data=json.dumps(body).encode() if body else None,
-                                 headers={"Authorization": AUTH, "Content-Type": "application/json"})
-    return json.load(urllib.request.urlopen(req, context=CTX))
-
-
-def flat(d, p=""):
-    out = {}
-    for k, v in d.items():
-        key = p + k
-        if isinstance(v, dict):
-            out.update(flat(v, key + "."))
-        else:
-            out[key] = v
-    return out
-
-
-def load(index):
-    docs, r = {}, es(f"/{index}/_search?scroll=2m", {"size": 2000, "sort": ["_doc"]})
-    while r["hits"]["hits"]:
-        for h in r["hits"]["hits"]:
-            s = h["_source"]
-            w = s.get("winlog", {})
-            if "channel" in w and "record_id" in w:
-                docs.setdefault((w["channel"], str(w["record_id"])), flat(s))
-        r = es("/_search/scroll", {"scroll": "2m", "scroll_id": r["_scroll_id"]})
-    return docs
-
-
-def norm(v):
-    if isinstance(v, list):
-        return sorted(json.dumps(x, sort_keys=True) for x in v)
-    return str(v)
-
-
-a_name, b_name = sys.argv[1], sys.argv[2]
-A, B = load(a_name), load(b_name)
-common = sorted(set(A) & set(B))
-only_a, only_b, diff, both = Counter(), Counter(), Counter(), Counter()
-examples = {}
-for k in common:
-    a, b = A[k], B[k]
-    for f in set(a) | set(b):
-        if f in a and f not in b:
-            only_a[f] += 1
-        elif f in b and f not in a:
-            only_b[f] += 1
-        else:
-            both[f] += 1
-            if norm(a[f]) != norm(b[f]):
-                diff[f] += 1
-                examples.setdefault(f, (k, a[f], b[f]))
-
-is_t = lambda f: f.startswith(TRANSPORT)
-print(f"{a_name} : {len(A)} événements ; {b_name} : {len(B)} ; communs : {len(common)}")
-for title, c in ((f"présents seulement dans {a_name}", only_a), (f"présents seulement dans {b_name}", only_b)):
-    real = [(f, n) for f, n in c.most_common() if not is_t(f)]
-    print(f"\n== {title} : {len(real)} champs (hors transport)")
-    for f, n in real[:60]:
-        print(f"   {n:6d}  {f}")
-    if len(real) > 60:
-        print(f"   … {len(real) - 60} autres")
-print(f"\n== valeurs différentes (hors transport)")
-for f, n in diff.most_common():
-    if not is_t(f):
-        k, va, vb = examples[f]
-        print(f"   {n:6d}/{both[f]:<6d} {f}   ex. {k[0]}/{k[1]} : {str(va)[:60]!r} ≠ {str(vb)[:60]!r}")
-print(f"\n== transport (attendus) : " + ", ".join(sorted({f for f in list(only_a) + list(only_b) + list(diff) if is_t(f)})))
-```
-
-### 7.18 Source du mode Winlogbeat — `otel-opamp/otelcol-contrib-windows.yaml`
-
-Configuration Contrib du premier test du lab (envoi direct en OTLP/HTTP vers Logstash, abandonné) ; `gen-transform.py` en lit la transformation `transform/winlog` (contexte log) pour produire `gw-transform-winlogbeat.yaml`.
-
-```yaml
-# OpenTelemetry Collector Contrib 0.166.0 (distribution communautaire, sans composant Elastic) sur win11-elk.
-# Même configuration que le collecteur EDOT (otel-opamp/otel-opamp-windows.yaml) pour comparer :
-#   - mêmes 4 journaux (windows_event_log), même transformation Winlogbeat (transform/winlog, OTTL), même OpAMP vers Fleet ;
-#   - sortie vers Logstash : Contrib n'a pas d'exportateur « logstash » (protocole Beats, propre à Elastic), donc
-#     OTLP/HTTP en JSON vers l'entrée http de Logstash (pipeline pool1-otlp_in, port 5047, logstash-1), qui découpe
-#     l'enveloppe OTLP et écrit dans logs-windows.eventlog_contrib-default ;
-#   - mapping.mode retiré : option supprimée dans Contrib 0.166 (EDOT 9.5.4 l'ignorait) ; le mode ecs reste choisi par
-#     l'attribut de scope elastic.mapping.mode, sans effet ici puisque les journaux ne vont plus à l'exportateur elasticsearch ;
-#   - télémétrie du collecteur sur 127.0.0.1:14317 (4317 est pris par EDOT).
-# Installé dans C:\otelcol-contrib, tâche planifiée « otelcol-contrib » (SYSTEM, au démarrage) : windows/contrib-setup-admin.ps1.
-# Secrets : C:\otel-opamp\env.ps1 (mêmes clés OPAMP_API_KEY / ES_API_KEY que le collecteur EDOT), chargé par run-contrib.ps1.
-# instance_uid OpAMP = agent.id : 6b71865e-68b1-404b-87e2-87ac76d90848
-extensions:
-  opamp:
-    server:
-      http:
-        endpoint: https://192.168.138.6:8220/v1/opamp
-        headers:
-          Authorization: ApiKey ${env:OPAMP_API_KEY}
-        tls:
-          ca_file: C:\otelcol-contrib\ca.crt
-          server_name_override: fleet-server.orb.local
-    instance_uid: 6b71865e-68b1-404b-87e2-87ac76d90848
-    agent_description:
-      non_identifying_attributes:
-        elastic.collector.group_name: Windows lab
-        elastic.collector.group: windows-lab
-        elastic.display.name: ${env:COMPUTERNAME}
-        config.name: otelcol-contrib-windows
-        config.description: OTel Collector Contrib 0.166.0 on Windows 11 (comparison with EDOT and Winlogbeat)
-        tags: windows,contrib-test
-        deployment.environment.name: lab
-  file_storage/eventlog:
-    directory: C:\otelcol-contrib\storage
-    create_directory: true
-receivers:
-  otlp:
-    protocols:
-      grpc:
-        endpoint: 127.0.0.1:14317
-  windows_event_log/application:
-    channel: Application
-    start_at: beginning
-    storage: file_storage/eventlog
-  windows_event_log/system:
-    channel: System
-    start_at: beginning
-    storage: file_storage/eventlog
-  windows_event_log/powershell:
-    channel: Microsoft-Windows-PowerShell/Operational
-    start_at: beginning
-    storage: file_storage/eventlog
-  windows_event_log/security:
-    channel: Security
-    start_at: beginning
-    storage: file_storage/eventlog
-    ignore_channel_errors: true
-processors:
-  resource/eventlog:
-    attributes:
-    - key: data_stream.dataset
-      value: windows.eventlog_contrib
-      action: upsert
-    - key: host.name
-      value: ${env:COMPUTERNAME}
-      action: upsert
-    - key: deployment.environment.name
-      value: lab
-      action: upsert
-  transform/winlog:
-    error_mode: ignore
-    log_statements:
-    - context: resource
-      statements:
-      - set(attributes["host.name"], ToLowerCase(attributes["host.name"]))
-    - context: scope
-      statements:
-      - set(attributes["elastic.mapping.mode"], "ecs")
-    - context: log
-      statements:
-      - set(attributes["agent.type"], "otelcol-contrib")
-      - set(attributes["agent.name"], "${env:COMPUTERNAME}")
-      - set(attributes["agent.id"], "6b71865e-68b1-404b-87e2-87ac76d90848")
-      - set(attributes["agent.version"], "0.166.0")
-      - set(attributes["winlog.api"], "wineventlog")
-      - set(attributes["winlog.channel"], body["channel"])
-      - set(attributes["winlog.computer_name"], body["computer"])
-      - set(attributes["winlog.event_id"], String(body["event_id"]["id"]))
-      - set(attributes["winlog.record_id"], String(body["record_id"]))
-      - set(attributes["winlog.provider_name"], body["provider"]["name"])
-      - set(attributes["winlog.provider_guid"], body["provider"]["guid"]) where body["provider"]["guid"] != nil and body["provider"]["guid"] != ""
-      - set(attributes["winlog.event_source"], body["provider"]["event_source"]) where body["provider"]["event_source"] != nil and body["provider"]["event_source"] != ""
-      - set(attributes["winlog.process.pid"], Int(body["execution"]["process_id"])) where body["execution"]["process_id"] != nil
-      - set(attributes["winlog.process.thread.id"], Int(body["execution"]["thread_id"])) where body["execution"]["thread_id"] != nil
-      - set(attributes["winlog.activity_id"], body["correlation"]["activity_id"]) where body["correlation"]["activity_id"] != nil
-      - set(attributes["winlog.related_activity_id"], body["correlation"]["related_activity_id"]) where body["correlation"]["related_activity_id"] != nil
-      - set(attributes["winlog.user.identifier"], body["security"]["user_id"]) where body["security"]["user_id"] != nil
-      - set(attributes["winlog.version"], Int(body["version"])) where body["version"] != nil and body["version"] != ""
-      - set(attributes["winlog.time_created"], body["system_time"])
-      - set(attributes["winlog.opcode"], body["opcode"]) where body["opcode"] != nil and body["opcode"] != ""
-      - set(attributes["winlog.opcode"], body["rendering_info"]["opcode"]) where body["rendering_info"]["opcode"] != nil and body["rendering_info"]["opcode"] != ""
-      - set(attributes["winlog.keywords"], body["keywords"]) where IsString(body["keywords"]) and body["keywords"] != "" and not IsMatch(body["keywords"], "^0x")
-      - set(attributes["winlog.keywords"], body["rendering_info"]["keywords"]) where IsString(body["rendering_info"]["keywords"]) and body["rendering_info"]["keywords"] != ""
-      - set(attributes["winlog.keywords"], body["rendering_info"]["keywords"]) where IsList(body["rendering_info"]["keywords"]) and Len(body["rendering_info"]["keywords"]) > 0
-      - set(attributes["winlog.level"], ToLowerCase(body["level"])) where body["level"] != nil and body["level"] != ""
-      - set(attributes["winlog.level"], ToLowerCase(body["rendering_info"]["level"])) where body["rendering_info"]["level"] != nil and body["rendering_info"]["level"] != ""
-      - set(attributes["winlog.level"], "critical") where attributes["winlog.level"] == "1"
-      - set(attributes["winlog.level"], "error") where attributes["winlog.level"] == "2"
-      - set(attributes["winlog.level"], "warning") where attributes["winlog.level"] == "3"
-      - set(attributes["winlog.level"], "information") where attributes["winlog.level"] == "4" or attributes["winlog.level"] == "0"
-      - set(attributes["winlog.level"], "verbose") where attributes["winlog.level"] == "5"
-      - set(attributes["winlog.event_data"], body["event_data"]) where body["event_data"] != nil
-      - set(attributes["winlog.user_data"], body["user_data"]) where body["user_data"] != nil
-      - set(attributes["event.kind"], "event")
-      - set(attributes["event.module"], "windows")
-      - set(attributes["event.code"], attributes["winlog.event_id"])
-      - set(attributes["event.provider"], attributes["winlog.provider_name"])
-      - set(attributes["event.dataset"], "windows.eventlog_contrib")
-      - set(attributes["event.action"], "logged-in") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4624")
-      - set(attributes["event.action"], "logon-failed") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4625")
-      - set(attributes["event.action"], "logged-out") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4634" or attributes["event.code"] == "4647")
-      - set(attributes["event.action"], "logged-in-explicit") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4648")
-      - set(attributes["event.action"], "logged-in-special") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4672")
-      - set(attributes["event.action"], "created-process") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4688")
-      - set(attributes["event.action"], "exited-process") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4689")
-      - set(attributes["event.action"], "added-user-account") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4720")
-      - set(attributes["event.action"], "modified-user-account") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4738")
-      - set(attributes["event.action"], "deleted-user-account") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4726")
-      - set(attributes["event.action"], "added-member-to-group") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4732" or attributes["event.code"] == "4728")
-      - set(attributes["event.action"], "removed-member-from-group") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4733" or attributes["event.code"] == "4729")
-      - set(attributes["event.action"], "locked-out-user-account") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4740")
-      - set(attributes["event.action"], "group-membership-enumerated") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4798")
-      - set(attributes["event.action"], "user-member-enumerated") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4799")
-      - set(attributes["event.action"], "audit-log-cleared") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "1102")
-      - set(attributes["event.action"], "changed-audit-config") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4719" or attributes["event.code"] == "4907")
-      - set(attributes["event.action"], "credential-manager-read") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "5379")
-      - set(attributes["event.action"], "system-time-changed") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4616")
-      - set(attributes["event.action"], "password-hash-check") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4797")
-      - set(attributes["event.action"], "key-file-operation") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "5058")
-      - set(attributes["event.action"], "cryptographic-operation") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "5061")
-      - set(attributes["event.action"], "credential-manager-read") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "5382")
-      - set(attributes["event.outcome"], "success") where attributes["winlog.channel"] == "Security" and IsMatch(String(attributes["winlog.keywords"]), "Audit Success")
-      - set(attributes["event.outcome"], "failure") where attributes["winlog.channel"] == "Security" and IsMatch(String(attributes["winlog.keywords"]), "Audit Failure")
-      - set(attributes["event.outcome"], "failure") where IsMatch(attributes["event.code"], "^(4625|4771|4777)$") and attributes["winlog.channel"] == "Security"
-      - set(severity_text, attributes["winlog.level"]) where attributes["winlog.level"] != nil
-      - set(attributes["ecs.version"], "8.17.0")
-      - set(attributes["event.category"], "authentication") where attributes["winlog.channel"] == "Security" and (IsMatch(attributes["event.code"], "^(4624|4625|4634|4647|4648|4672)$"))
-      - set(attributes["user.name"], body["event_data"]["TargetUserName"]) where attributes["winlog.channel"] == "Security" and (IsMatch(attributes["event.code"], "^(4624|4625|4634|4647|4648)$"))
-      - set(attributes["user.domain"], body["event_data"]["TargetDomainName"]) where attributes["winlog.channel"] == "Security" and (IsMatch(attributes["event.code"], "^(4624|4625|4634|4647|4648)$"))
-      - set(attributes["user.id"], body["event_data"]["TargetUserSid"]) where attributes["winlog.channel"] == "Security" and (IsMatch(attributes["event.code"], "^(4624|4625|4634|4647)$"))
-      - set(attributes["user.name"], body["event_data"]["SubjectUserName"]) where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4672")
-      - set(attributes["user.domain"], body["event_data"]["SubjectDomainName"]) where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4672")
-      - set(attributes["user.id"], body["event_data"]["SubjectUserSid"]) where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4672")
-      - set(attributes["winlog.logon.type"], body["event_data"]["LogonType"]) where body["event_data"]["LogonType"] != nil
-      - set(attributes["winlog.logon.id"], body["event_data"]["TargetLogonId"]) where body["event_data"]["TargetLogonId"] != nil
-      - set(attributes["source.ip"], body["event_data"]["IpAddress"]) where body["event_data"]["IpAddress"] != nil and IsMatch(body["event_data"]["IpAddress"], "^[0-9a-fA-F:.]+$") and body["event_data"]["IpAddress"] != "::1" and body["event_data"]["IpAddress"] != "127.0.0.1"
-      - set(attributes["source.port"], Int(body["event_data"]["IpPort"])) where body["event_data"]["IpPort"] != nil and IsMatch(body["event_data"]["IpPort"], "^[0-9]+$") and body["event_data"]["IpPort"] != "0"
-      - set(attributes["source.domain"], body["event_data"]["WorkstationName"]) where body["event_data"]["WorkstationName"] != nil and body["event_data"]["WorkstationName"] != "-"
-      - set(attributes["process.executable"], body["event_data"]["ProcessName"]) where attributes["winlog.channel"] == "Security" and (IsMatch(attributes["event.code"], "^(4624|4625|4648)$") and body["event_data"]["ProcessName"] != "-")
-      - set(attributes["event.category"], "process") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4688")
-      - set(attributes["event.type"], "start") where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4688")
-      - set(attributes["process.executable"], body["event_data"]["NewProcessName"]) where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4688")
-      - set(attributes["process.command_line"], body["event_data"]["CommandLine"]) where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4688" and body["event_data"]["CommandLine"] != "")
-      - set(attributes["process.parent.executable"], body["event_data"]["ParentProcessName"]) where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4688")
-      - set(attributes["user.name"], body["event_data"]["SubjectUserName"]) where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4688")
-      - set(attributes["user.domain"], body["event_data"]["SubjectDomainName"]) where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4688")
-      - set(attributes["user.id"], body["event_data"]["SubjectUserSid"]) where attributes["winlog.channel"] == "Security" and (attributes["event.code"] == "4688")
-      - set(body, body["rendering_info"]["message"]) where IsMap(body) and body["rendering_info"]["message"] != nil
-      - set(body, body["message"]) where IsMap(body)
-  batch/eventlog:
-    send_batch_size: 100
-    send_batch_max_size: 100   # une requête OTLP = 100 événements au plus (entrée http de Logstash, tas limité)
-    timeout: 5s
-exporters:
-  elasticsearch/otel:
-    endpoints:
-    - https://192.168.138.15:9200
-    api_key: ${env:ES_API_KEY}
-    tls:
-      ca_file: C:\otelcol-contrib\ca.crt
-      server_name_override: es01.elk-lab.orb.local
-  otlp_http/logstash:
-    endpoint: http://192.168.139.242:5047
-    encoding: json
-    compression: none
-    retry_on_failure:
-      enabled: true
-    sending_queue:
-      enabled: true
-service:
-  extensions:
-  - opamp
-  - file_storage/eventlog
-  pipelines:
-    logs/eventlog:
-      receivers:
-      - windows_event_log/application
-      - windows_event_log/system
-      - windows_event_log/powershell
-      - windows_event_log/security
-      processors:
-      - resource/eventlog
-      - transform/winlog
-      - batch/eventlog
-      exporters:
-      - otlp_http/logstash
-    logs:
-      receivers:
-      - otlp
-      exporters:
-      - elasticsearch/otel
-    metrics:
-      receivers:
-      - otlp
-      exporters:
-      - elasticsearch/otel
-    traces:
-      receivers:
-      - otlp
-      exporters:
-      - elasticsearch/otel
-  telemetry:
-    logs:
-      processors:
-      - batch:
-          exporter:
-            otlp:
-              endpoint: http://127.0.0.1:14317
-              protocol: grpc
-    metrics:
-      readers:
-      - periodic:
-          exporter:
-            otlp:
-              endpoint: http://127.0.0.1:14317
-              protocol: grpc
-    resource:
-      deployment.environment.name: lab
-      elastic.collector.group: windows-lab
-      elastic.collector.group_name: Windows lab
-      service.instance.id: ${env:COMPUTERNAME}
-      service.name: otelcol-contrib
-      service.namespace: windows-lab
-    traces:
-      processors:
-      - batch:
-          exporter:
-            otlp:
-              endpoint: http://127.0.0.1:14317
-              protocol: grpc
-```
-
-### 7.19 Mesure CPU / mémoire des collecteurs sur la VM — `windows/proc-sampler.ps1`
-
-Tâche SYSTEM `proc-sampler` ; reconnaît `otelcol-contrib` depuis le 01/12. Vise encore es01 à l'ancienne IP (192.168.138.15) : à corriger (voir « Environnement du lab »).
-
-```powershell
-# Mesure neutre de la consommation des deux collecteurs de journaux Windows de win11-elk :
-#   - collecteur OTel (EDOT)  : processus dont l'exécutable est sous C:\otel-opamp\
-#   - Winlogbeat              : processus dont l'exécutable est sous C:\Program Files\Winlogbeat\
-#   - OTel Contrib (agent)    : processus dont l'exécutable est sous C:\otelcol-contrib\ (2026-12-01, test gateways A/B)
-# Toutes les $Interval secondes : CPU (% de la machine et % d'un cœur), mémoire (working set, privée),
-# entrées-sorties disque/réseau du processus, handles, threads ; un document par processus (compare.scope =
-# process) et un total par collecteur (compare.scope = total). Envoi groupé à Elasticsearch par curl.exe
-# (_bulk, data stream metrics-windows.process_compare-default, clé API « win11-proc-sampler »).
-#
-# Tourne sous SYSTEM (tâche planifiée « proc-sampler », installée par windows/compare-setup-admin.ps1) :
-# sous un compte standard, le temps CPU des processus SYSTEM n'est pas lisible.
-# Ce script ne dépend ni du collecteur OTel ni de Winlogbeat (aucun des deux ne se mesure lui-même).
-param(
-  [int]$Interval = 10,        # secondes entre deux mesures
-  [int]$FlushEvery = 6,       # envoi toutes les N mesures (60 s)
-  [switch]$Once               # test : 2 mesures, un envoi, puis arrêt
-)
-$ErrorActionPreference = 'Continue'
-$dir   = 'C:\proc-sampler'
-$es    = 'https://es01.elk-lab.orb.local:9200'
-$esIp  = '192.168.138.15'      # es01 : le nom est forcé vers cette adresse (--resolve), le certificat reste vérifié
-$key   = (Get-Content "$dir\sampler.key" -Raw).Trim()   # format id:clé
-$auth  = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($key))
-$cores = [Environment]::ProcessorCount
-$hostName = $env:COMPUTERNAME.ToLower()
-$prev  = @{}
-$lines = New-Object System.Collections.Generic.List[string]
-$n = 0
-
-function Get-Agent([string]$path) {
-  if ($path -like 'C:\otel-opamp\*') { return 'otel-collector' }
-  if ($path -like 'C:\Program Files\Winlogbeat\*') { return 'winlogbeat' }
-  if ($path -like 'C:\otelcol-contrib\*') { return 'otelcol-contrib' }
-  return $null
-}
-function Add-Doc($doc) {
-  $lines.Add('{"create":{}}')
-  $lines.Add(($doc | ConvertTo-Json -Compress -Depth 5))
-}
-function Send-Bulk {
-  if ($lines.Count -eq 0) { return }
-  $file = "$dir\bulk.ndjson"
-  [IO.File]::WriteAllText($file, (($lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
-  $out = & curl.exe -s -m 30 --cacert "$dir\ca.crt" --ssl-no-revoke --resolve "es01.elk-lab.orb.local:9200:$esIp" `
-           -H "Authorization: ApiKey $auth" -H 'Content-Type: application/x-ndjson' `
-           -X POST "$es/metrics-windows.process_compare-default/_bulk" --data-binary "@$file" 2>&1
-  $ok = ($out -match '"errors":false')
-  Add-Content "$dir\sampler.log" ("{0} envoi {1} docs : {2}" -f (Get-Date -Format s), ($lines.Count / 2), $(if ($ok) { 'ok' } else { ($out | Out-String).Substring(0, [Math]::Min(400, ($out | Out-String).Length)) }))
-  $lines.Clear()
-}
-
-while ($true) {
-  $t0 = Get-Date
-  $now = [DateTime]::UtcNow
-  $ts = $now.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
-  $totals = @{}
-  $procs = Get-CimInstance Win32_Process -Filter "Name='elastic-agent.exe' OR Name='elastic-otel-collector.exe' OR Name='winlogbeat.exe' OR Name='otelcol-contrib.exe'"
-  foreach ($p in $procs) {
-    $agent = Get-Agent $p.ExecutablePath
-    if (-not $agent) { continue }
-    $gp = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
-    if (-not $gp) { continue }
-    $cpuSec = $null; try { $cpuSec = $gp.TotalProcessorTime.TotalSeconds } catch { }
-    $rd = [double]$p.ReadTransferCount; $wr = [double]$p.WriteTransferCount
-    $c = [ordered]@{
-      agent = $agent; scope = 'process'
-      memory_working_set_bytes = [long]$gp.WorkingSet64
-      memory_private_bytes     = [long]$gp.PrivateMemorySize64
-      handles = [int]$gp.HandleCount; threads = [int]$gp.Threads.Count
-    }
-    if ($null -ne $cpuSec) { $c.cpu_seconds_total = [double]$cpuSec }
-    $k = [string]$p.ProcessId
-    if ($prev.ContainsKey($k) -and $null -ne $cpuSec) {
-      $dt = ($now - $prev[$k].t).TotalSeconds
-      if ($dt -gt 0) {
-        $core = [Math]::Max(0.0, ($cpuSec - $prev[$k].cpu) / $dt * 100.0)
-        $c.cpu_core_pct = [double]$core
-        $c.cpu_pct = [double]($core / $cores)
-        $c.io_read_bytes_per_sec  = [double][Math]::Max(0.0, ($rd - $prev[$k].r) / $dt)
-        $c.io_write_bytes_per_sec = [double][Math]::Max(0.0, ($wr - $prev[$k].w) / $dt)
-      }
-    }
-    if ($null -ne $cpuSec) { $prev[$k] = @{ t = $now; cpu = $cpuSec; r = $rd; w = $wr } }
-    Add-Doc ([ordered]@{
-      '@timestamp' = $ts
-      data_stream = @{ type = 'metrics'; dataset = 'windows.process_compare'; namespace = 'default' }
-      host = @{ name = $hostName }
-      process = @{ name = $p.Name; pid = [long]$p.ProcessId; executable = $p.ExecutablePath }
-      compare = $c
-    })
-    if (-not $totals.ContainsKey($agent)) {
-      $totals[$agent] = [ordered]@{ agent = $agent; scope = 'total'; process_count = 0; memory_working_set_bytes = [long]0; memory_private_bytes = [long]0; handles = 0; threads = 0 }
-    }
-    $T = $totals[$agent]
-    $T.process_count++; $T.memory_working_set_bytes += $c.memory_working_set_bytes; $T.memory_private_bytes += $c.memory_private_bytes
-    $T.handles += $c.handles; $T.threads += $c.threads
-    foreach ($f in 'cpu_pct', 'cpu_core_pct', 'io_read_bytes_per_sec', 'io_write_bytes_per_sec') {
-      if ($c.Contains($f)) { $T[$f] = [double]($(if ($T.Contains($f)) { $T[$f] } else { 0.0 }) + $c[$f]) }
-    }
-  }
-  foreach ($T in $totals.Values) {
-    Add-Doc ([ordered]@{
-      '@timestamp' = $ts
-      data_stream = @{ type = 'metrics'; dataset = 'windows.process_compare'; namespace = 'default' }
-      host = @{ name = $hostName }
-      compare = $T
-    })
-  }
-  # processus disparus (redémarrage) : oublier leur dernière mesure
-  foreach ($k in @($prev.Keys)) { if (-not ($procs | Where-Object { [string]$_.ProcessId -eq $k })) { $prev.Remove($k) } }
-
-  $n++
-  if ($Once -and $n -ge 2) { Send-Bulk; break }
-  if (-not $Once -and ($n % $FlushEvery) -eq 0) { Send-Bulk }
-  $wait = $Interval - ((Get-Date) - $t0).TotalSeconds
-  if ($wait -gt 0) { Start-Sleep -Milliseconds ([int]($wait * 1000)) }
-}
-```
-
-### 7.20 Exécution dans la VM depuis le Mac — `windows/winrun.sh`
-
-Utilisé pour déposer les fichiers dans `C:\elk\` et lancer les vérifications sans droits d'administrateur (vmrun, compte `elk`).
-
-```bash
-#!/bin/bash
-# Exécute un script PowerShell dans la VM Windows win11-elk via VMware Tools (vmrun, sans réseau) et
-# affiche sa sortie. Compte local « elk », mot de passe WIN_ELK_PASSWORD (.env).
-#
-#   ./windows/winrun.sh script.ps1 [fichier ...]      # fichiers copiés dans C:\elk\ avant l'exécution
-#   ./windows/winrun.sh - <<'EOF' ... EOF             # script sur l'entrée standard
-#
-# La VM ne doit pas être chiffrée (sinon vmrun exige le mot de passe de chiffrement).
-set -euo pipefail
-LAB_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VMX="${WIN_VMX:-$HOME/Virtual Machines.localized/win11-elk.vmwarevm/win11-elk.vmx}"
-R="/Applications/VMware Fusion.app/Contents/Library/vmrun"
-PW=$(grep '^WIN_ELK_PASSWORD=' "$LAB_DIR/.env" | cut -d= -f2-)
-g() { "$R" -T fusion -gu elk -gp "$PW" "$@"; }
-
-src="${1:?usage : $0 script.ps1|- [fichier ...]}"; shift
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-if [ "$src" = - ]; then cat > "$tmp/run.ps1"; else cp "$src" "$tmp/run.ps1"; fi
-
-g createDirectoryInGuest "$VMX" 'C:\elk' >/dev/null 2>&1 || true
-for f in "$@"; do g copyFileFromHostToGuest "$VMX" "$f" "C:\\elk\\$(basename "$f")"; done
-g copyFileFromHostToGuest "$VMX" "$tmp/run.ps1" 'C:\elk\run.ps1'
-# Sortie redirigée dans un fichier (vmrun ne renvoie pas la sortie standard du programme invité)
-g runProgramInGuest "$VMX" -activeWindow 'C:\Windows\System32\cmd.exe' \
-  '/c powershell -NoProfile -ExecutionPolicy Bypass -File C:\elk\run.ps1 > C:\elk\run.out 2>&1' || true
-g copyFileFromGuestToHost "$VMX" 'C:\elk\run.out' "$tmp/run.out"
-# Encodage : UTF-16 si en-tête FF FE, sinon ANSI (Windows-1252)
-if [ "$(head -c2 "$tmp/run.out" | xxd -p)" = fffe ]; then iconv -f UTF-16LE -t UTF-8 "$tmp/run.out"
-else iconv -f CP1252 -t UTF-8 "$tmp/run.out"; fi | tr -d '\r'
-```
-
-### 7.21 Génération de cette doc — `docs/render-otel-gateway-doc.py`
+### 7.10 Génération de cette doc — `docs/render-otel-gateway-doc.py`
 
 ````python
 #!/usr/bin/env python3
@@ -2723,20 +2706,20 @@ OUT.write_text(text, encoding="utf-8")
 print(f"{OUT.relative_to(LAB)} : {len(text.splitlines())} lignes, {len(heads)} sections")
 ````
 
-### 7.22 Vues de données Kibana
+### 7.11 Vues de données Kibana
 
-| Vue (nom affiché) | Motif | Contenu |
+| Vue | Motif | Contenu |
 |---|---|---|
-| Windows – agent OTel via gateway A (Kafka) | `logs-windowseventlogreceiver_gw_kafka.otel-*` | chemin A, mode relais |
-| Windows – agent OTel via gateway B (Logstash direct) | `logs-windowseventlogreceiver_gw_logstash.otel-*` | chemin B avec Ruby (alimenté jusqu'au 04/12) |
-| Windows – gateway B brut (enveloppes OTLP, sans ruby) | `logs-windows.gw_http_raw-*` | chemin B actuel : un document par lot |
-| Windows – gateway A (Kafka) : documents REFUSÉS (failure store) | `logs-windowseventlogreceiver_gw_kafka.otel-default::failures` | documents refusés par Elasticsearch (essai sans passthrough) |
+| Windows – agent OTel via gateway A (Kafka) | `logs-windowseventlogreceiver_gw_kafka.otel-*` | chemin en place (messages complets) |
+| Windows – gateway A (Kafka) brut, sans transform/passthrough | `logs-windows.gw_kafka_raw-*` | messages bruts (voir 3.4) : événement Windows au premier niveau |
 
-Les trois premières sont dans `alerting/data-views.json` (recréées par `./alerting/deploy.sh`). Dans les vues `.otel` : `body.structured.*` (événement), `attributes.*` (dont `snr`), `resource.attributes.*` (poste, agent).
+Dans `alerting/data-views.json` (recréées par `./alerting/deploy.sh`). Champs : `body.structured.*` (événement), `attributes.*` (dont `snr`), `resource.attributes.*` (poste, agent). Documents refusés : `logs-windowseventlogreceiver_gw_kafka.otel-default::failures` (ES|QL `FROM …::failures`).
 
 ---
 
 ## 8. Tests et résultats
+
+Les sections 8.1 à 8.5 viennent du **test A/B du 01/12** (gateway A par Kafka, gateway B par Logstash HTTP, gateway en mode Winlogbeat). Elles ont conduit à retenir A ; la gateway B a été abandonnée le 07/12.
 
 ### 8.1 Test de bout en bout (événement 4624 synthétique)
 
@@ -2853,9 +2836,29 @@ L'agent Contrib léger est **presque à égalité avec Winlogbeat**. EDOT est fa
 | `snr` sur la gateway | ligne de 15 champs produite pour un événement arrivé sans `snr` |
 | Taille moyenne d'un document (relais) | ~22 Ko : XML brut + message (×4 : XML, `snr`, `details`, `rendering_info`) |
 
+### 8.7 Architecture retenue sur le cluster recréé (07/12)
+
+| Vérification | Résultat |
+|---|---|
+| Agent (un exportateur, `snr` sur l'agent) | 98 événements lus, 98 envoyés, aucun échec |
+| Gateway (fichier unique) | relais, `labels.otel_gateway: otel-gateway` |
+| Kafka | messages visibles dans Redpanda Console |
+| Elasticsearch (cluster neuf) | documents indexés, ligne `snr` de 15 champs, **0 refusé**, retard Kafka nul |
+
+### 8.8 Essais d'encodage et messages bruts (07/12)
+
+| Étape | Résultat |
+|---|---|
+| Gateway en `otlp_json` sans passthrough | 1 message Kafka = 1 lot (41 événements) ; 24 documents « lot » dans le data stream `.otel` |
+| Gateway en `raw` sans passthrough | 444 documents refusés (alias `message`), interruption du flux win11 |
+| Retour à `raw` + passthrough | 242 documents en quelques minutes, 0 refus |
+| Traitement Logstash des messages bruts, puis republication des 462 événements de l'essai | 462 indexés dans `logs-windows.gw_kafka_raw-default`, 0 refus, `@timestamp` = heure de l'événement |
+
 ---
 
 ## 9. Problèmes rencontrés et enseignements
+
+9.1 concerne la gateway B, abandonnée ; il reste utile pour qui voudrait relier OTel à Logstash sans Kafka.
 
 ### 9.1 Cas B : plantage mémoire de Logstash
 
@@ -2901,7 +2904,7 @@ En production, deux mesures s'imposent :
   - La télémétrie de l'EDOT de la VM est cassée pour la même raison.
   - Les deux sont à corriger, ce qui demande un passage administrateur pour `proc-sampler`.
 - **Le redémarrage de la machine `otel-gateway` relance la gateway soc-lab** (service activé), qui occupe le port 4317.
-- **Unités systemd transitoires :** les gateways ne survivent pas à un redémarrage de la machine. Il faut relancer `run-gateways.sh`.
+- **Unités systemd transitoires :** les gateways ne survivent pas à un redémarrage de la machine. Il faut relancer `run-gateway.sh`.
 - **Outil de sécurité de Claude Code :** il refuse un `rm` dans un `orb … sh -c`. Les scripts écrivent donc dans de nouveaux fichiers plutôt que de supprimer.
 
 ### 9.6 Failure store : refus silencieux
@@ -2920,6 +2923,33 @@ L'exportateur `otlp_http` envoie toujours des lots. Sans le Ruby, Logstash index
 
 `agent-gw.log` n'est jamais vidé : après un redémarrage, ses dernières lignes contiennent encore les erreurs de l'ancien processus. `contrib-gw-apply-admin.ps1` ne montre que les lignes après le dernier « Everything is ready ».
 
+### 9.10 Licence d'essai expirée
+
+Le 05/12, la licence d'essai a expiré : Kibana refuse toute modification des pipelines Logstash (403), et la gestion centralisée ne transmet plus les changements aux Logstash (ils gardent la dernière liste). Un nouvel essai n'est possible que sur un **nouveau cluster** (`eligible_to_start_trial: false`). Le cluster a été recréé le 07/12 : volumes de données et d'état des agents supprimés, CA et certificats conservés, puis redéploiement (`logstash/deploy.sh security pipelines`, `fleet/deploy.sh all`, `grafana/deploy.sh security`, `beats/deploy.sh security`, `alerting/deploy.sh`, `synthetics/deploy.sh`). Alternative durable : licence Basic et pipelines Logstash en fichiers locaux.
+
+### 9.11 Recréation : pièges rencontrés
+
+- **Jetons d'inscription périmés dans les conteneurs d'agents :** `fleet/deploy.sh` charge `.env` au début puis y écrit les nouveaux jetons ; `docker compose` reprend les anciennes valeurs de l'environnement du script. Correction : `docker compose --profile agents up -d --force-recreate …` depuis un shell neuf.
+- **Agents des machines OrbStack :** le script saute les machines où Elastic Agent est installé ; désinstaller d'abord (`elastic-agent uninstall --force`).
+- **Logstash ne se resynchronise pas** après la recréation : redémarrage nécessaire pour reprendre la liste de pipelines du nouveau cluster.
+
+### 9.12 Secret en ligne de commande
+
+`proc-sampler` lance `curl.exe` avec `-H "Authorization: ApiKey …"` : la clé apparaît en clair dans les événements 4688 (`CommandLine`), donc dans `snr`, `details` et le XML brut. Passer les secrets par fichier (`curl -H @fichier`), jamais en argument.
+
+### 9.13 Un message `otlp_json` = un lot
+
+En production, un message `otlp_json` (ou une requête OTLP/HTTP) porte tout un lot de l'agent : Logstash devrait le découper. Avec `raw`, Kafka porte un événement par message.
+
+### 9.14 Modèle d'index `.otel` et documents bruts
+
+Un data stream `logs-*.otel-*` attend la structure OTel (`body.text`, `body.structured`, `attributes`, `resource.attributes`) : `message` y est un alias de `body.text`. Un document « plat » contenant `message` y est refusé en totalité, sans erreur côté Logstash. Un document qui n'a pas la structure OTel doit aller dans un data stream sans `.otel`.
+
+### 9.15 Relire et republier depuis Kafka
+
+Avec 24 h de rétention, Kafka permet de rattraper des événements refusés : retrouver les offsets d'une période (`kafka-get-offsets.sh --time <ms>`), relire les messages (`kafka-console-consumer.sh --partition … --offset …`), les republier (`kafka-console-producer.sh`) une fois la cause corrigée. Les doublons éventuels (documents déjà indexés) sont à écarter avant republication.
+
+
 ---
 
 ## 10. Exploitation : vérifier, mesurer, dépanner
@@ -2928,90 +2958,50 @@ L'exportateur `otlp_http` envoie toujours des lots. Sans le Ruby, Logstash index
 orb() { ~/.orbstack/bin/orb "$@"; }
 P=$(grep '^ELASTIC_PASSWORD=' .env | cut -d= -f2-)
 
-# Gateways : état, journaux
-orb -m otel-gateway -u root systemctl status otelcol-gw-a otelcol-gw-b --no-pager
-orb -m otel-gateway -u root journalctl -u otelcol-gw-a -o cat --no-pager | tail -20
+# Gateway : état, journal, métriques
+orb -m otel-gateway -u root systemctl status otelcol-gateway --no-pager
+orb -m otel-gateway -u root journalctl -u otelcol-gateway -o cat --no-pager | tail -20
+orb -m otel-gateway curl -s http://127.0.0.1:8888/metrics |
+  grep -E '^otelcol_(receiver_accepted|receiver_refused|exporter_sent|exporter_send_failed)_log_records|^otelcol_exporter_queue_size'
 
-# Métriques des gateways (reçus, envoyés, file, CPU, mémoire)
-for p in 8888 8889; do orb -m otel-gateway curl -s http://127.0.0.1:$p/metrics |
-  grep -E '^otelcol_(receiver_accepted|receiver_refused|exporter_sent|exporter_send_failed)_log_records|^otelcol_exporter_queue_size|^otelcol_process_(cpu_seconds|memory_rss)'; done
+# Kafka : messages (Redpanda Console http://localhost:8080) et retard du groupe Logstash
+docker exec kafka-lab /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group logstash-pool1-gw
 
-# Kafka : retard du groupe Logstash par partition
-docker exec kafka-lab /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
-  --describe --group logstash-pool1-gw
-
-# Logstash : pipelines chargés, compteurs, tas
+# Logstash
 orb -m logstash-1 curl -s 'http://127.0.0.1:9600/_node/stats/pipelines/pool1-gw_kafka_in?pretty' | grep -A4 '"events"'
-orb -m logstash-1 curl -s http://127.0.0.1:9600/_node/stats/jvm | python3 -c 'import sys,json;print(json.load(sys.stdin)["jvm"]["mem"]["heap_used_percent"])'
 
-# Elasticsearch : volumes, doublons
-for ds in logs-windows.gw_kafka-default logs-windows.gw_logstash-default; do
-  curl -s --cacert certs/ca.crt -u "elastic:$P" "https://localhost:9200/$ds/_count"; echo; done
-curl -s --cacert certs/ca.crt -u "elastic:$P" "https://localhost:9200/_cat/indices/.fs-logs-windows*?v&expand_wildcards=all"   # failure store
+# Elasticsearch : volume et refus
+curl -s --cacert certs/ca.crt -u "elastic:$P" "https://localhost:9200/logs-windowseventlogreceiver_gw_kafka.otel-default/_count"
 curl -s --cacert certs/ca.crt -u "elastic:$P" "https://localhost:9200/logs-windowseventlogreceiver_gw_kafka.otel-default::failures/_count"
-
-# Comparaison des champs
-python3 otel-gateway/compare-fields.py logs-windows.gw_kafka-default logs-windows.winlogbeat-default
-
-# Test de charge (sur la gateway, après GW_DATASET_SUFFIX=_load ./otel-gateway/run-gateways.sh)
-orb -m otel-gateway -u root python3 /opt/otelcol-gw/replay.py --port 4318 --repeat 3 --concurrency 4 \
-  --file /opt/otelcol-gw/capture/replay-source.jsonl
 ```
 
-**Agent Windows** (dans la VM ; métriques lisibles sans droits d'administrateur) :
+**Agent Windows** (dans la VM) :
 
 ```powershell
 (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8899/metrics).Content -split "`n" |
   Select-String '^otelcol_(receiver_accepted|exporter_sent|exporter_send_failed)_log_records'
 Get-Content C:\otelcol-contrib\agent-gw.log -Tail 50          # administrateur
-Get-ScheduledTask otelcol-contrib-gw                           # administrateur (tâche SYSTEM)
 Get-Counter '\Process(otelcol-contrib)\% Processor Time','\Process(otelcol-contrib)\Working Set - Private' -SampleInterval 5 -MaxSamples 12
 ```
-
-**Data streams créés :**
-
-| Data stream | Contenu |
-|---|---|
-| `logs-windowseventlogreceiver_gw_kafka.otel-default` | **A, en continu** (mode relais) ; failure store : `::failures` |
-| `logs-windows.gw_http_raw-default` | **B, en continu** (enveloppes OTLP, Ruby en commentaire) |
-| `logs-windowseventlogreceiver_gw_logstash.otel-default` | B mode relais avec Ruby (jusqu'au 04/12) |
-| `logs-windows.gw_kafka-default` | A, mode Winlogbeat (01/12 → 04/12) |
-| `logs-windows.gw_logstash-default` | B, mode Winlogbeat (rafale initiale en partie perdue) |
-| `logs-windows.gw_kafka_load-default`, `logs-windows.gw_logstash_load-default` | tests de charge (événements rejoués, doublons voulus) |
-| `logs-windows.gw_kafka_wlbpipe-default` | A réindexé à travers `winlogbeat-9.5.4-routing` |
 
 ---
 
 ## 11. Retour arrière
 
 ```bash
-# Gateways de test (puis, si voulu, relancer la gateway soc-lab)
-./otel-gateway/run-gateways.sh stop
-~/.orbstack/bin/orb -m otel-gateway -u root systemctl start otelcol-contrib
-
-# Kafka
-docker rm -f kafka-lab
-
-# Pipelines Logstash (gestion centralisée)
+./otel-gateway/run-gateway.sh stop
+~/.orbstack/bin/orb -m otel-gateway -u root systemctl start otelcol-contrib     # gateway soc-lab, si voulu
+docker rm -f redpanda-console kafka-lab
 P=$(grep '^ELASTIC_PASSWORD=' .env | cut -d= -f2-)
-for id in pool1-gw_kafka_in pool1-gw_http_in; do
-  curl -s -u "elastic:$P" -H 'kbn-xsrf: true' -X DELETE "http://localhost:5601/api/logstash/pipeline/$id" -w "$id : %{http_code}\n"; done
-
-# Data streams de test (à vérifier avant suppression)
-for ds in logs-windowseventlogreceiver_gw_kafka.otel-default logs-windowseventlogreceiver_gw_logstash.otel-default \
-          logs-windows.gw_http_raw-default logs-windows.gw_kafka-default logs-windows.gw_logstash-default \
-          logs-windows.gw_kafka_load-default logs-windows.gw_logstash_load-default logs-windows.gw_kafka_wlbpipe-default; do
-  curl -s --cacert certs/ca.crt -u "elastic:$P" -X DELETE "https://localhost:9200/_data_stream/$ds"; echo; done
+curl -s -u "elastic:$P" -H 'kbn-xsrf: true' -X DELETE http://localhost:5601/api/logstash/pipeline/pool1-gw_kafka_in -w "%{http_code}\n"
+curl -s --cacert certs/ca.crt -u "elastic:$P" -X DELETE "https://localhost:9200/_data_stream/logs-windowseventlogreceiver_gw_kafka.otel-default"
 ```
 
-Revenir à une config agent précédente (dans la VM, en administrateur) : `contrib-gw-apply-admin.ps1 -Config C:\otelcol-contrib\agent-gw.yaml.bak-<date>`.
-
-Désinstaller l'agent, dans la VM, en administrateur :
+Agent, dans la VM, en administrateur : revenir à une config précédente avec `contrib-gw-apply-admin.ps1 -Config C:\otelcol-contrib\agent-gw.yaml.bak-<date>`, ou désinstaller :
 
 ```powershell
 Stop-ScheduledTask otelcol-contrib-gw; Unregister-ScheduledTask otelcol-contrib-gw -Confirm:$false
 Get-Process otelcol-contrib -ErrorAction SilentlyContinue | Stop-Process
-# facultatif : Remove-Item C:\otelcol-contrib\agent-gw.yaml, gw.token, run-agent-gw.ps1, storage-gw\ -Recurse
 ```
 
 ---
@@ -3021,26 +3011,22 @@ Get-Process otelcol-contrib -ErrorAction SilentlyContinue | Stop-Process
 | Sujet | Lab | Production |
 |---|---|---|
 | Kafka | 1 nœud, PLAINTEXT, réplication 1 | ≥ 3 brokers, SASL_SSL (SCRAM), `replication.factor` 3, `min.insync.replicas` 2 |
-| Gateways | 2 processus sur 1 machine, unités transitoires | pool de N VM (≥ 2 par site) derrière une VIP L4, service systemd permanent |
+| Gateways | 1 processus sur 1 machine, unité transitoire | pool de N VM (≥ 2 par site) derrière une VIP L4, service systemd permanent |
 | Certificat gateway | CA du lab, IP dans le certificat | CA d'entreprise, nom de la VIP ; agents avec `include_system_ca_certs_pool: true` |
 | Jeton | un seul | un par site ou par OU, liste `tokens` sur la gateway, rotation |
-| Agent | 2 exportateurs (A et B), 4 journaux complets, `start_at: beginning` | 1 exportateur, requêtes XPath par rôle (`query`), `start_at: end` au premier démarrage, déploiement MSI + configuration par GPO/SCCM/Intune |
+| Agent | 1 exportateur, 33 récepteurs filtrés par XPath, `start_at: end`, `agent.id` fixe | 1 exportateur vers la VIP, requêtes XPath par rôle (`query`), `agent.id` lu sur le poste, déploiement MSI + configuration par GPO/SCCM/Intune |
 | Logstash | tas de 512 Mo, file mémoire sur `*_in` | tas dimensionné, file persistée, `document_id` déterministe contre les doublons |
-| Champs | transformation OTTL complète (Security partielle) | document Winlogbeat brut sur la gateway + `pipeline => "winlogbeat-<version>-routing"` dans Logstash |
+| Champs | événement OTel tel quel (`body.structured`, `attributes`, `resource`) + ligne `snr` | idem ; ou format Winlogbeat + `pipeline => "winlogbeat-<version>-routing"` si les règles et tableaux de bord l'exigent |
 
 ---
 
 ## 13. Suite proposée
 
-1. **Parité Winlogbeat :**
-   - ajouter `pipeline => "winlogbeat-9.5.4-routing"` (sortie dédiée ou `pool1-elasticsearch_out` conditionnel) ;
-   - simplifier la transformation de la gateway : garder la forme brute Winlogbeat et supprimer les règles ECS que l'ingest pipeline refait ;
-   - corriger sur la gateway les GUID en majuscules, `\r\n` → `\n`, `host.name` non modifié, `opcode`, et une table des codes `%%` courants ;
-   - refaire `compare-fields.py`.
-2. **Mesure de l'agent :** corriger l'IP d'es01 dans `proc-sampler.ps1` (passage administrateur), puis mesurer une rafale et le régime normal sur plusieurs heures.
-3. **Fiabilité de A :** file persistée sur `pool1-gw_kafka_in`, `document_id` déterministe, puis nouveau test de plantage de Logstash.
-4. **Sécurité de Kafka :** SASL_SSL (SCRAM) sur `kafka-lab`, côté gateway et côté Logstash.
-5. **Gateways permanentes :** unités systemd définitives, ou abandon du service soc-lab sur cette machine.
-6. **Agent sans valeurs propres au poste :** `agent.id` depuis `resourcedetection` (`host.id` = MachineGuid), `agent.version` par une variable posée au lancement (`OTELCOL_VERSION`).
-7. **Alléger les documents :** passer `filter/security` sur le `body` (règles 2, 4, 5), puis retirer `include_log_record_original` (~moitié du volume).
-8. **Nettoyage :** retirer le bloc TEST de `pool1-gw_kafka_in` ; capture `gw-a-capture.yaml` à activer seulement à la demande ; choisir le sort du chemin B (Ruby ou abandon).
+1. **Logstash :** file persistée et `document_id` déterministe (empreinte de `computer` + `channel` + `record_id`) contre les doublons, y compris lors d'une republication depuis Kafka.
+2. **Nettoyage des essais du 07/12 :** supprimer les 24 documents « lot » `otlp_json` du data stream `.otel` et les refus du failure store (désormais indexés dans le data stream brut).
+3. **Agent sans valeurs propres au poste :** `agent.id` depuis `resourcedetection` (`host.id` = MachineGuid), `agent.version` par une variable posée au lancement.
+4. **Alléger les documents :** passer `filter/security` sur le `body` (règles 2, 4, 5), puis retirer `include_log_record_original` (~moitié du volume).
+5. **Sécurité de Kafka :** SASL_SSL (SCRAM) côté gateway et côté Logstash.
+6. **Gateway permanente :** unité systemd définitive ; plusieurs gateways derrière une VIP en production.
+7. **VM Windows sur le cluster recréé :** réinscrire l'agent Fleet, recréer la clé de `proc-sampler` (passée par fichier, voir 9.12).
+8. **Licence :** prévoir la licence Basic et des pipelines Logstash en fichiers locaux, ou une licence payante, avant l'expiration du 06/01/2027.
