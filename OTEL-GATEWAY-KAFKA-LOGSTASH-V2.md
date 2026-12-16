@@ -3,7 +3,7 @@
 *Lab elk-lab. Test des architectures le 2026-12-01 ; architecture retenue le 2026-12-07 ; test des récepteurs, HAProxy, tests de pannes, Splunk et format Snare le 2026-12-11 ; doc à jour au 2026-12-13.*
 
 **Architecture retenue :** agent OTel Contrib (Windows) → **HAProxy** → N gateways OTel Contrib → **Kafka** ← Logstash → **Splunk** (destination finale réelle, format **Snare** attendu par le SOC) et Elasticsearch.
-Destinations : Splunk index `windows_snare` (sourcetype `snare`) ; Elasticsearch `logs-windowseventlogreceiver_gw_kafka.otel-default` (vue Kibana « Windows – agent OTel via gateway A (Kafka) »).
+Destinations : Splunk index `windows_snare` (sourcetype `snare`) ; Elasticsearch **`logs-windowseventlogreceiver_gw_kafka-default`** depuis le 16/12 (champs à plat, vue Kibana « Windows – agent OTel via Kafka (champs à plat, depuis le 16/12) ») ; avant : `logs-windowseventlogreceiver_gw_kafka.otel-default` (vue « Windows – agent OTel via gateway A (Kafka) »).
 Messages Kafka consultables dans **Redpanda Console** : http://localhost:8080. Splunk Web : http://localhost:8000.
 
 **Objectif de fiabilité : ni perte ni doublon.** État atteint : **au moins une fois** de la gateway à Splunk (aucune perte mesurée lors des pannes de gateway, HAProxy, Kafka, Logstash ; des doublons possibles, repérables par `event_uid`). Restent ouverts : perte au plantage de l'agent (8.11, correction prête), dédoublonnage avant Splunk (13).
@@ -1303,7 +1303,22 @@ Les événements d'audit Security n'ont pas d'utilisateur dans `<System><Securit
 
 **Événement Splunk** (construit par `pool1-splunk_out`, 7.13) : `event` = ligne Snare ; `time` = `@timestamp` (TimeCreated) en secondes, **en chaîne** (9.21) ; `host` ; `source` = `WinEventLog:<journal>` ; `sourcetype` = `snare` ; `index` = `windows_snare` ; champs indexés `event_uid`, `event_code`, `record_id`, `channel`, `otel_gateway`.
 
-**`event_uid`** : empreinte SHA-256 (filtre `fingerprint`, `concatenate_sources`) de `host.name`, `log.channel`, `event.record_id` et `system_time`. Même événement Windows = même `event_uid`, quel que soit le nombre de passages (relivraison Kafka, republication). Recherche des doublons : `index=windows_snare | stats count by event_uid | where count > 1`.
+**`event_uid`** : empreinte SHA-256 de chaque événement, **calculée par la gateway** depuis le 16/12 (champ `event_uid` à la racine du document ; avant : par Logstash dans `splunk_out`, filtre `fingerprint`). Formule (inchangée) :
+
+```
+SHA256( "|[attributes][event.record_id]|" + record_id + "|[attributes][log.channel]|" + journal
+      + "|[body][structured][system_time]|" + system_time + "|[resource][attributes][host.name]|" + poste + "|" )
+```
+
+Pourquoi pas de collision :
+- **clé** : poste + journal + n° d'enregistrement + heure de l'événement (TimeCreated, 100 ns). `record_id` seul ne suffit pas : il repart de 1 si le journal est recréé ; il faudrait alors le même numéro **et** la même heure au 100 ns près ;
+- **concaténation sans ambiguïté** : chaque valeur précédée de son libellé, ordre fixe (pas de confusion « a|bc » / « ab|c ») ;
+- **SHA-256** : probabilité de collision ~2⁻¹²⁸, négligeable même pour des milliards d'événements ;
+- **limite** : deux postes de même nom (clones, domaines différents). Parade : ajouter un identifiant machine (`host.id` = MachineGuid, 13) ; cela changerait les empreintes à partir de ce jour-là.
+
+Les libellés sont ceux de l'ancien format (noms des champs de Logstash) : les empreintes calculées avant et après le 16/12 sont identiques pour un même événement. Vérifié : 15/15 vrais événements avec la même empreinte côté gateway (ES) et côté Logstash (Splunk), et un log de test identique au calcul de référence. `splunk_out` reprend `event_uid` du message et ne le recalcule (même formule) que s'il manque.
+
+Même événement Windows = même `event_uid`, quel que soit le nombre de passages (relivraison Kafka, republication). Recherche des doublons : `index=windows_snare | stats count by event_uid | where count > 1`.
 
 **Champ `punct` de Splunk :** signature de ponctuation calculée par Splunk sur les 30 premiers signes de `_raw` (`\t` pour les tabulations, `_` pour les espaces). Toutes les lignes Snare bien formées ont le même `punct` (à date égale de format) : `| stats count by punct` repère une ligne mal formée. Sans rôle pour le SOC ; désactivable par `ANNOTATE_PUNCT = false` (props.conf, sourcetype `snare`).
 
@@ -2328,6 +2343,9 @@ service:
 - 11/12, **plusieurs gateways derrière HAProxy** : un seul fichier, paramétré par variables (`GW_NAME`, `GW_HTTP_PORT`, `GW_HEALTH_PORT`, `GW_METRICS_PORT`, `GW_MEM_LIMIT_MIB`, `GW_MEM_SPIKE_MIB`, `GW_TOKEN`, `GW_DATASET`, `GW_DS_SUFFIX`) lues dans `gateway-<i>.env` ; écoute sur 127.0.0.1 uniquement.
 - 13/12, **télémétrie interne vers Elasticsearch** : récepteur local `otlp/telemetry` (127.0.0.1:1432<i>, sans TLS), pipeline `metrics/telemetry` (récepteurs `otlp` — agents via HAProxy — et `otlp/telemetry`) → exportateur `elasticsearch/telemetry` ; `service.telemetry` : ressource `data_stream.dataset=collectortelemetry`, `host.name` / `service.instance.id` = nom de la gateway, lecteur `periodic` OTLP toutes les 30 s (le lecteur Prometheus :888<i> est gardé). En 0.166, l'exportateur `elasticsearch` est en mode OTel et route par `data_stream.*` par défaut (`mapping.mode` et `metrics_dynamic_index` n'existent plus).
 - 13/12, **comptage du flux** (dashboard Grafana, 10.2) : connecteur `count/flow` (pipeline `logs/count` branché sur le récepteur `otlp`, sans effet sur Kafka), récepteur `kafkametrics` (topic `windows-eventlog`, groupe `logstash-pool1-gw`), pipeline `metrics/flow` → `metrics-otelflow.otel-default` (clé API étendue à ce data stream).
+- 16/12, **événement Windows à plat** : `body.structured` supprimé, ses champs (réduits aux champs Snare) passent à la racine par `merge_maps` : `computer`, `channel`, `record_id`, `system_time`, `event_id.id`, `provider.name`, `keywords`, `message`, `rendering_info.*`, `security.*` ; un log texte va dans `message`. Ordre de priorité en cas de nom commun : ressource > attributs > événement. `splunk_out` lit `[system_time]` (à défaut `[body][structured][system_time]`) : `event_uid` inchangé (vérifié : record 148614 dans Splunk avec l'`event_uid` attendu). `loadtest.py` adapté (`loadtest.seq` à la racine, data stream `logs-loadtest_gw_kafka-default`) : 300/300 reçus, 0 doublon.
+- 16/12, **attributs et ressource à plat** : `merge_maps` range les attributs (sauf `data_stream.*`) puis la ressource (prioritaire en cas de nom commun) **à la racine** du message : `snr`, `host.name`, `log.channel`, `event.code`, `event.record_id`, `log.record.original`, `agent.*`, `tags`, `environment`… ; plus d'objets `attributes` ni `resource`. Le suffixe de destination ne garde plus `.otel` : **`logs-windowseventlogreceiver_gw_kafka-default`** (modèle `logs` standard, mode logsdb, mappings ECS), car le modèle `logs-*.otel-*` refuse un `host.name` ou un `message` à la racine (alias, 9.14). Voir 9.26.
+- 16/12, **événement réduit aux champs Snare** (`transform/passthrough`, `keep_keys`) : `body.structured` ne garde que `computer`, `channel`, `record_id`, `event_id`, `provider.name`, `keywords`, `message`, `rendering_info` (`keywords`, `message`, `task`), `security` et `system_time` (`@timestamp`, `event_uid` de Splunk). Retirés : `event_data`, `details`, `level`, `opcode`, `task`, `version`, `execution`, `correlation`, `user_data`… Attributs (dont `snr` et `log.record.original`) et ressource : inchangés, envoyés en entier. Conséquence : les champs `body.structured.event_data.*` n'arrivent plus dans Elasticsearch (vues et recherches qui les utilisent à revoir) ; le détail reste dans `message` et dans le XML brut.
 - 11/12, **réponse après écriture dans Kafka** : processeur `batch/kafka` retiré du pipeline, `sending_queue` de l'exportateur `kafka` désactivée, `retry_on_failure` limité à 60 s. L'agent (via HAProxy) ne reçoit 200 qu'une fois les événements écrits dans Kafka ; sinon il reçoit une erreur et réessaie. Avec `batch`, une gateway tuée perdait ce qu'elle avait déjà acquitté (2 715 événements, 9.19).
 
 ```yaml
@@ -2364,8 +2382,9 @@ service:
 #   TLS côté serveur (certificat signé par la CA du lab, HAProxy rechiffre), AUCUN certificat client : les agents
 #   s'authentifient par jeton bearer, vérifié ici (HAProxy transmet l'en-tête Authorization). gRPC désactivé le 11/12.
 # Mise en forme (transform/passthrough) : tout l'événement OTel est rangé dans le body, car l'exportateur kafka en
-#   encodage raw n'envoie que le body : @timestamp, body.structured (événement Windows), attributes (dont snr),
-#   resource.attributes (poste, agent), data_stream (de l'agent, + suffixe GW_DS_SUFFIX avant « .otel »).
+#   encodage raw n'envoie que le body : @timestamp, événement Windows réduit aux champs Snare, attributs (dont snr)
+#   et ressource (poste, agent), TOUT À PLAT à la racine depuis le 2026-12-16, data_stream (de l'agent,
+#   + suffixe GW_DS_SUFFIX, sans « .otel » : logs-windowseventlogreceiver_gw_kafka-default).
 # Sortie : topic Kafka windows-eventlog, 1 message JSON = 1 événement ; consultable dans Redpanda Console
 #   (http://localhost:8080). Logstash (pool1-gw_kafka_in) le lit en codec json.
 extensions:
@@ -2436,6 +2455,13 @@ processors:
       - context: log
         statements:
           - set(cache["src"], body)
+          # 2026-12-16 : événement Windows RÉDUIT aux champs qui servent à la ligne Snare (transform/snr de l'agent),
+          #   plus system_time (@timestamp, event_uid de la sortie Splunk). Retirés : event_data, details, level,
+          #   opcode, task, version, execution, correlation, user_data… Attributs (dont snr et log.record.original) et
+          #   ressource : envoyés en entier.
+          - keep_keys(cache["src"], ["computer", "channel", "record_id", "event_id", "provider", "keywords", "message", "rendering_info", "security", "system_time"]) where IsMap(cache["src"])
+          - keep_keys(cache["src"]["provider"], ["name"]) where IsMap(cache["src"]) and IsMap(cache["src"]["provider"])
+          - keep_keys(cache["src"]["rendering_info"], ["keywords", "message", "task"]) where IsMap(cache["src"]) and IsMap(cache["src"]["rendering_info"])
           - set(body, {})
           # heure de l'événement : TimeCreated du récepteur Windows (7 décimales), sinon heure du log, sinon de lecture
           - set(body["@timestamp"], cache["src"]["system_time"]) where IsMap(cache["src"]) and cache["src"]["system_time"] != nil
@@ -2443,22 +2469,39 @@ processors:
           - set(body["@timestamp"], FormatTime(observed_time, "%Y-%m-%dT%H:%M:%SZ")) where body["@timestamp"] == nil
           - set(body["observed_timestamp"], FormatTime(observed_time, "%Y-%m-%dT%H:%M:%SZ"))
           - set(body["severity_text"], severity_text) where severity_text != ""
-          # contenu d'origine (body.structured / body.text : noms attendus par le modèle d'index logs-*.otel-*)
-          - set(body["body"]["structured"], cache["src"]) where IsMap(cache["src"])
-          - set(body["body"]["text"], cache["src"]) where IsString(cache["src"])
-          - set(body["attributes"], attributes)
-          - set(body["resource"]["attributes"], resource.attributes)
+          # 2026-12-16 : événement Windows (réduit aux champs Snare) À PLAT, à la racine du document : computer,
+          #   channel, record_id, system_time, event_id.id, provider.name, keywords, message, rendering_info.*,
+          #   security.* (plus de body.structured). Log texte (message brut) : champ message.
+          - merge_maps(body, cache["src"], "upsert") where IsMap(cache["src"])
+          - set(body["message"], cache["src"]) where IsString(cache["src"])
+          # 2026-12-16 : attributs et ressource À PLAT, à la racine du document (snr, log.channel, event.code,
+          #   host.name, agent.*…), sans préfixe attributes. / resource.attributes. En cas de nom commun, la ressource
+          #   l'emporte (même priorité que dans le modèle .otel). data_stream.* de l'agent : destination, pas des champs.
+          - set(cache["attrs"], attributes)
+          - delete_matching_keys(cache["attrs"], "^data_stream\\.")
+          - merge_maps(body, cache["attrs"], "upsert")
+          - merge_maps(body, resource.attributes, "upsert")
+          # 2026-12-16 : EMPREINTE de l'événement Windows (event_uid), identique pour un même événement quel que soit
+          #   le nombre de passages (nouvel essai de l'agent, relivraison Kafka, republication) -> repérer les doublons.
+          #   Clé : poste + journal + n° d'enregistrement + heure de l'événement (TimeCreated, 100 ns) ; record_id seul
+          #   ne suffit pas (il repart de 1 si le journal est recréé). Chaque valeur est précédée de son libellé, dans
+          #   un ordre fixe : pas d'ambiguïté de concaténation (« a|bc » / « ab|c »). SHA-256 : collision ~2^-128.
+          #   Formule IDENTIQUE à celle utilisée jusqu'ici par Logstash (filtre fingerprint, concatenate_sources : noms
+          #   de champs triés, « |nom|valeur| ») : les event_uid déjà dans Splunk restent comparables.
+          #   Calculée seulement si les 4 valeurs existent (événements Windows) ; sinon pas d'event_uid.
+          - set(body["event_uid"], SHA256(Concat(["|[attributes][event.record_id]|", attributes["event.record_id"], "|[attributes][log.channel]|", attributes["log.channel"], "|[body][structured][system_time]|", cache["src"]["system_time"], "|[resource][attributes][host.name]|", resource.attributes["host.name"], "|"], ""))) where IsString(attributes["event.record_id"]) and IsString(attributes["log.channel"]) and IsMap(cache["src"]) and IsString(cache["src"]["system_time"]) and IsString(resource.attributes["host.name"])
           # destination : data_stream.* de l'agent, valeurs par défaut sinon
           - set(body["data_stream"]["type"], attributes["data_stream.type"]) where attributes["data_stream.type"] != nil
           - set(body["data_stream"]["type"], "logs") where body["data_stream"]["type"] == nil
           - set(body["data_stream"]["dataset"], attributes["data_stream.dataset"]) where attributes["data_stream.dataset"] != nil
-          # suffixe de la gateway inséré avant « .otel » : windowseventlogreceiver.otel -> windowseventlogreceiver_gw_kafka.otel
+          # suffixe de la gateway, « .otel » RETIRÉ (2026-12-16 : document à plat, refusé par le modèle logs-*.otel-* où
+          #   host.name, message… sont des alias) : windowseventlogreceiver.otel -> windowseventlogreceiver_gw_kafka
+          #   -> data stream logs-windowseventlogreceiver_gw_kafka-default (modèle logs standard, ECS)
           #   ($$ : « $ » littéral pour OTTL ; ${env:…} est remplacé par le collecteur au démarrage)
-          - replace_pattern(body["data_stream"]["dataset"], "^(.*?)(\\.otel)?$", "$${1}${env:GW_DS_SUFFIX}$${2}") where attributes["data_stream.dataset"] != nil
+          - replace_pattern(body["data_stream"]["dataset"], "^(.*?)(\\.otel)?$", "$${1}${env:GW_DS_SUFFIX}") where attributes["data_stream.dataset"] != nil
           - set(body["data_stream"]["dataset"], "${env:GW_DATASET}") where body["data_stream"]["dataset"] == nil
           - set(body["data_stream"]["namespace"], attributes["data_stream.namespace"]) where attributes["data_stream.namespace"] != nil
           - set(body["data_stream"]["namespace"], "default") where body["data_stream"]["namespace"] == nil
-          - delete_matching_keys(body["attributes"], "^data_stream\\.")
           # trace de la gateway qui a transmis
           - set(body["labels"]["otel_gateway"], "${env:GW_NAME}")
           # tout est dans le body : attributs OTel vidés
@@ -2948,7 +2991,7 @@ Source : vrais lots ExportLogsServiceRequest JSON capturés (une requête par li
 (4104 PowerShell dont ScriptBlockText fait --synthetic-kb Kio).
 Avec --run, chaque événement est marqué pour être compté de bout en bout (Kafka, Elasticsearch) :
   attributes loadtest.run = <run>, loadtest.seq = <numéro unique dans la passe> ;
-  data_stream.dataset = loadtest.otel -> data stream logs-loadtest_gw_kafka.otel-default (à part des vrais journaux).
+  data_stream.dataset = loadtest.otel -> data stream logs-loadtest_gw_kafka-default (à part des vrais journaux ; .otel retiré par la gateway depuis le 16/12).
 Un lot refusé (HTTP != 200, connexion coupée) est renvoyé, avec attente croissante, pendant --retry-for secondes au
 plus (comme retry_on_failure de l'agent). Affiche (JSON) : événements acceptés et abandonnés, durée, débit, nouveaux
 essais par cause, et temps de réponse.
@@ -3247,9 +3290,10 @@ Ne transmet que les événements qui ont une ligne `snr` (les autres sont compt�
 # <pool>-elasticsearch_out.
 #
 # Un événement Splunk par événement Windows :
-#   event      = ligne Snare calculée par l'agent (attributes.snr, 15 champs séparés par des tabulations) ;
+#   event      = ligne Snare calculée par l'agent (snr, 15 champs séparés par des tabulations) ;
 #   time       = heure de l'événement Windows (@timestamp = system_time), en secondes epoch ;
-#   host       = poste (resource.attributes.host.name) ; source = WinEventLog:<journal> ;
+#   host       = poste (host.name) ; source = WinEventLog:<journal> ;
+#   (2026-12-16 : message à plat, champs à la racine ; l'ancien format attributes / resource.attributes est encore lu)
 #   sourcetype = snare ; index = windows_snare ;
 #   fields     = champs indexés : event_uid (empreinte SHA-256 de poste|journal|record_id|heure : identifiant stable
 #                d'un événement Windows, pour repérer et écarter les doublons), event_code, record_id, channel,
@@ -3272,40 +3316,50 @@ input {
   }
 }
 filter {
-  if ![attributes][snr] {
+  # 2026-12-16 : deux formats de message acceptés.
+  #   - à plat (gateway depuis le 16/12) : champs à la racine, noms avec un point : [snr], [host.name], [log.channel]…
+  #   - ancien (attributes / resource.attributes) : messages encore dans Kafka au moment du changement, republication.
+  if ![snr] and ![attributes][snr] {
     drop { id => "splunk_drop_no_snr" }
-  }
-  fingerprint {
-    id                  => "splunk_event_uid"
-    source              => ["[resource][attributes][host.name]", "[attributes][log.channel]",
-                            "[attributes][event.record_id]", "[body][structured][system_time]"]
-    concatenate_sources => true
-    method              => "SHA256"
-    target              => "[@metadata][event_uid]"
   }
   # Événement HEC construit en JSON (la sortie http l'envoie tel quel) : seuls les champs voulus, échappement correct
   ruby {
     id   => "splunk_hec_event"
     code => '
       require "json"
-      ch   = event.get("[attributes][log.channel]")
+      require "openssl"
+      g    = lambda { |*refs| refs.each { |r| v = event.get(r); return v unless v.nil? }; nil }
+      host = g.call("[host.name]", "[resource][attributes][host.name]", "[attributes][host.name]")
+      ch   = g.call("[log.channel]", "[attributes][log.channel]")
+      rid  = g.call("[event.record_id]", "[attributes][event.record_id]")
+      # event_uid : MÊME calcul qu à l origine (filtre fingerprint, concatenate_sources, SHA-256) avec les noms de
+      #   champs de l ancien format comme libellés : un événement garde le même event_uid avant et après le passage
+      #   à plat (repérage des doublons dans Splunk). Même formule que windows/agent-test/analyse.py.
+      src  = { "[resource][attributes][host.name]" => host, "[attributes][log.channel]" => ch,
+               "[attributes][event.record_id]" => rid,
+               "[body][structured][system_time]" => g.call("[system_time]", "[body][structured][system_time]") }
+      # 2026-12-16 : empreinte calculée par la gateway (champ event_uid, même formule) ; recalculée ici seulement
+      #   pour les messages qui ne l ont pas (ancien format, republication)
+      uid  = event.get("[event_uid]") ||
+             OpenSSL::Digest::SHA256.hexdigest(src.keys.sort.map { |k| "|#{k}|#{src[k]}" }.join + "|")
       hec  = {
         # en chaîne : JRuby écrirait un grand nombre décimal en notation scientifique (1.797E9), que HEC refuse
         #   (« Error in handling indexed fields », code 15)
         "time"       => format("%.3f", event.get("@timestamp").to_f),
-        "host"       => event.get("[resource][attributes][host.name]") || event.get("[attributes][host.name]"),
+        "host"       => host,
         "source"     => "WinEventLog:#{ch}",
         "sourcetype" => "snare",
         "index"      => "windows_snare",
-        "event"      => event.get("[attributes][snr]"),
+        "event"      => g.call("[snr]", "[attributes][snr]"),
         "fields"     => {
-          "event_uid"    => event.get("[@metadata][event_uid]"),
-          "event_code"   => event.get("[attributes][event.code]"),
-          "record_id"    => event.get("[attributes][event.record_id]"),
+          "event_uid"    => uid,
+          "event_code"   => g.call("[event.code]", "[attributes][event.code]"),
+          "record_id"    => rid,
           "channel"      => ch,
           "otel_gateway" => event.get("[labels][otel_gateway]")
         }.compact
       }.compact
+      event.set("[@metadata][event_uid]", uid)
       event.set("[@metadata][hec]", hec.to_json)
     '
   }
@@ -3463,7 +3517,7 @@ from pathlib import Path
 
 LAB = Path(__file__).resolve().parents[1]
 ORB = str(Path.home() / ".orbstack/bin/orb")
-DS = "logs-loadtest_gw_kafka.otel-default"
+DS = "logs-loadtest_gw_kafka-default"   # 2026-12-16 : champs à plat (avant : logs-loadtest_gw_kafka.otel-default)
 TOPIC = "windows-eventlog"
 KBIN = "/opt/kafka/bin"
 
@@ -3687,7 +3741,8 @@ for p, end in k1.items():
     for l in out.splitlines():
         if a.run not in l:
             continue
-        s = json.loads(l)["attributes"].get("loadtest.seq")
+        m = json.loads(l)   # à plat depuis le 16/12 ; ancien format : sous attributes
+        s = m.get("loadtest.seq") or m.get("attributes", {}).get("loadtest.seq")
         seen[s] = seen.get(s, 0) + 1
 dup_k = sum(v - 1 for v in seen.values() if v > 1)
 print(f"KAFKA    {len(seen)}/{total} événements distincts, {total - len(seen)} manquants, {dup_k} doublons "
@@ -3698,7 +3753,7 @@ if a.no_es:
     raise SystemExit(0)
 
 # ------------------------------------------------------------------------------------------------ Elasticsearch
-q = {"term": {"attributes.loadtest.run": a.run}}
+q = {"term": {"loadtest.run": a.run}}
 last, stable, t1, n = -1, 0, time.time(), 0
 while time.time() - t1 < a.wait_es:
     try:
@@ -3717,7 +3772,7 @@ while time.time() - t1 < a.wait_es:
     last = n
     time.sleep(5)
 n = es(f"/{DS}/_count", {"query": q})["count"]
-dups = es(f"/{DS}/_search", {"size": 0, "query": q, "aggs": {"d": {"terms": {"field": "attributes.loadtest.seq",
+dups = es(f"/{DS}/_search", {"size": 0, "query": q, "aggs": {"d": {"terms": {"field": "loadtest.seq",
                                                                              "min_doc_count": 2, "size": 10000}}}})
 extra = sum(b["doc_count"] - 1 for b in dups["aggregations"]["d"]["buckets"])
 uniq = n - extra
@@ -4195,6 +4250,21 @@ Pour le journal **Security**, ces numéros sont fixés par Microsoft et identiqu
 
 L'exportateur `loadbalancing` d'OTel répartit par clé (trace, service…) pour garder ensemble les données liées : utile pour l'échantillonnage de traces, pas pour des journaux indépendants. Il demande une couche de collecteurs supplémentaire et la liste des gateways (DNS ou statique). HAProxy, devant les gateways : adresse unique pour les agents, santé, redistribution et nouvel essai, statistiques, **sans changer la config des agents**. Retenu : HAProxy (en production, une VIP L4 ou une paire HAProxy en keepalived).
 
+### 9.26 Champs à plat : changement de data stream (16/12)
+
+Depuis le 16/12, **tout le document est à plat** : attributs, ressource et champs de l'événement Windows (plus de `body.structured`). Dans le modèle `logs-*.otel-*`, `attributes` et `resource.attributes` sont de type `passthrough` : `attributes.snr` est **aussi** visible sous `snr` (alias, une seule copie stockée). Pour n'avoir que les noms courts, la gateway range désormais attributs et ressource à la racine du message. Un tel document est refusé par le modèle `.otel` (`host.name`, `message` y sont des alias), d'où le nouveau data stream sans `.otel`, sur le modèle `logs` standard.
+
+| Élément | Adaptation |
+|---|---|
+| Sortie Splunk (`splunk_out.conf`) | lit `[snr]`, `[host.name]`, `[log.channel]`… et, à défaut, l'ancien format (`[attributes][…]`, `[resource][attributes][…]`) ; `event_uid` calculé en Ruby **avec la même formule et les mêmes libellés qu'avant** : un événement garde le même `event_uid` (vérifié sur les deux formats et sur le premier événement réel : record 148600, présent dans Splunk avec l'`event_uid` attendu) |
+| Grafana | datasource `es-win-otel-kafka` sur les deux data streams ; requêtes sur `host.name` / `log.channel` (champs réels dans le nouveau, alias dans l'ancien) |
+| Kibana | nouvelle vue « Windows – agent OTel via Kafka (champs à plat, depuis le 16/12) » (`alerting/data-views.json`) |
+| `analyse.py` | interroge les deux data streams sur `log.channel` / `event.record_id` |
+
+**Vérifié :** 20 vrais documents convertis à plat indexés sans erreur dans un data stream jetable (supprimé) ; premier document réel dans `logs-windowseventlogreceiver_gw_kafka-default` à 19:54 UTC, puis suite continue des `record_id` (148599 dans l'ancien, 148600 dans le nouveau).
+
+**Limite :** dans le modèle `logs`, les textes sont des `keyword` avec `ignore_above: 1024`. Une ligne `snr` ou un XML de plus de 1 024 caractères est conservé dans le document mais **n'est pas interrogeable** (recherche, agrégation). À corriger si besoin par un modèle propre au data stream (`snr` en `wildcard` ou `match_only_text`).
+
 ### 9.25 Environnement : mémoire du Mac saturée
 
 Pendant les tests, Docker et `docker exec` se sont bloqués faute de mémoire. Libéré en arrêtant Grafana, fleet-server, kibana-agent, synthetics-agent et une application tierce. Splunk (3 Go, émulé) s'ajoute à la charge : surveiller la mémoire avant un test de charge.
@@ -4249,7 +4319,7 @@ http://grafana.orb.local:3000/d/elk-lab-windows-flow (dossier `elk-lab`). Géné
 | Gateways : reçus | connecteur `count/flow` des gateways (`otelflow.gateway.log_records`, par poste et journal) | `es-otelflow` |
 | Kafka | récepteur `kafkametrics` des gateways : offsets des partitions, offsets et retard du groupe | `es-otelflow` |
 | Logstash | intégration Logstash (`metrics-logstash.pipeline`) | `es-logstash` |
-| Elasticsearch | documents de `logs-windowseventlogreceiver_gw_kafka.otel-*` | `es-win-otel-kafka` |
+| Elasticsearch | documents de `logs-windowseventlogreceiver_gw_kafka-*` (à plat, depuis le 16/12) et `…_gw_kafka.otel-*` (avant), requêtes sur `host.name` / `log.channel` | `es-win-otel-kafka` |
 | Splunk | API de recherche (`tstats`), compte Splunk `grafana` en lecture seule de `windows_snare` | `splunk-rest` (plugin Infinity 4.1.8) |
 
 **Limites :** Kafka et Logstash ne sont pas filtrables par poste (un topic, un pipeline) ; les tests de charge y apparaissent, pas dans Elasticsearch (data stream `loadtest`). Comptes à la réception (agent, gateway, Kafka, Logstash) contre heure de l'événement (ES, Splunk) : comparer des périodes fermées. Les métriques Logstash et Splunk dépendent de Logstash (arrêté sur logstash-1 au 13/12) et de l'agent Elastic de chaque nœud Logstash. Le failure store d'Elasticsearch n'est pas affiché (`grafana_reader` n'a pas le privilège `read_failure_store`).
@@ -4360,8 +4430,9 @@ Get-Process otelcol-contrib -ErrorAction SilentlyContinue | Stop-Process
 8. **Tests restants :** arrêt brutal de la VM ; nouvel essai Logstash → Splunk (HEC indisponible) ; montée en charge (nombre de gateways) ; endurance (`--rate 100 --duration 3600`) ; gros événements (limite Kafka de 1 Mo, `--synthetic-kb 900`).
 9. **Nettoyage des tests du 11/12 :** data stream `logs-loadtest_gw_kafka.otel-default` ; 6 événements `New-WinEvent` (`elk-suppress-test-142001`) dans Elasticsearch ; exportateurs `debug` (agent et gateways).
 10. **Nettoyage des essais du 07/12 :** supprimer les 24 documents « lot » `otlp_json` du data stream `.otel` et les refus du failure store (désormais indexés dans le data stream brut).
-11. **Agent sans valeurs propres au poste :** `agent.id` depuis `resourcedetection` (`host.id` = MachineGuid), `agent.version` par une variable posée au lancement.
-12. **XML brut selon la demande du SOC :** `filter/security` lit le body depuis le 11/12 ; `include_log_record_original` reste sur l'agent. Si le SOC n'en veut pas (ou seulement pour certains journaux), le retirer sur la gateway, avant `transform/passthrough` (−31 % de volume) :
+11. **Identifiant machine dans l'empreinte :** `host.id` (MachineGuid, par `resourcedetection`) dans `event_uid`, et `document_id` = `event_uid` dans `elasticsearch_out` (doublons ES supprimés).
+12. **Agent sans valeurs propres au poste :** `agent.id` depuis `resourcedetection` (`host.id` = MachineGuid), `agent.version` par une variable posée au lancement.
+13. **XML brut selon la demande du SOC :** `filter/security` lit le body depuis le 11/12 ; `include_log_record_original` reste sur l'agent. Si le SOC n'en veut pas (ou seulement pour certains journaux), le retirer sur la gateway, avant `transform/passthrough` (−31 % de volume) :
    ```yaml
    transform/xml:
      error_mode: ignore
@@ -4370,8 +4441,8 @@ Get-Process otelcol-contrib -ErrorAction SilentlyContinue | Stop-Process
        # ou seulement hors Security :
        # - delete_key(log.attributes, "log.record.original") where log.attributes["log.channel"] != "Security"
    ```
-13. **Sécurité de Kafka :** SASL_SSL (SCRAM) côté gateway et côté Logstash.
-14. **Gateways et HAProxy permanents :** unités systemd définitives, service haproxy activé ; en production, répartiteur redondant.
-15. **VM Windows sur le cluster recréé :** réinscrire l'agent Fleet, recréer la clé de `proc-sampler` (passée par fichier, voir 9.12).
-16. **Journaux désactivés :** les activer par GPO avant le démarrage de l'agent (9.18).
-17. **Licence :** prévoir la licence Basic et des pipelines Logstash en fichiers locaux, ou une licence payante, avant l'expiration du 06/01/2027.
+14. **Sécurité de Kafka :** SASL_SSL (SCRAM) côté gateway et côté Logstash.
+15. **Gateways et HAProxy permanents :** unités systemd définitives, service haproxy activé ; en production, répartiteur redondant.
+16. **VM Windows sur le cluster recréé :** réinscrire l'agent Fleet, recréer la clé de `proc-sampler` (passée par fichier, voir 9.12).
+17. **Journaux désactivés :** les activer par GPO avant le démarrage de l'agent (9.18).
+18. **Licence :** prévoir la licence Basic et des pipelines Logstash en fichiers locaux, ou une licence payante, avant l'expiration du 06/01/2027.
