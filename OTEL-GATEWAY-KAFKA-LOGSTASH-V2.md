@@ -4537,7 +4537,1980 @@ La mise en forme ne change que la présentation : le générateur vérifie que l
 
 Pour installer une variante : la copier dans `C:\elk\`, puis lancer en administrateur `contrib-gw-apply-admin.ps1 -Config C:\elk\<variante>.yml`. Pour vérifier chaque filtre sur le poste : `windows/agent-test/replay-queries-admin.ps1 -Json C:\elk\<variante>-queries.json`, en administrateur, car Security, CAPI2 et les journaux SMB ne sont pas lisibles autrement.
 
-Config installée sur win11-elk depuis le 24/12 :
+Les trois variantes sont recopiées en entier ci-dessous. Seuls les récepteurs et la liste du pipeline `logs/autres` diffèrent ; le reste est identique à 7.1.
+
+**Variante 1 : Winlogbeat** (`configotel-agent-winlogbeat.yml`, 32 récepteurs ; même contenu que 7.1, filtres au nouveau format) :
+
+```yaml
+# VARIANTE 1 : WINLOGBEAT (config actuelle, 32 récepteurs ; filtres XML mis en forme, contenu inchangé) — généré le 2026-12-24 par windows/wec/build_agent_variants.py à partir de windows/configotel-win-modif.yml.
+# Processeurs, exportateur, extensions et télémétrie identiques à la config actuelle ; seuls les récepteurs changent.
+receivers:
+  # 2026-12-18 (captures) : récepteur dédié à la télémétrie interne de l'agent (service.telemetry ci-dessous),
+  #   transmise à la gateway par l'exportateur des logs (pipeline metrics/internal) : plus de jeton dans la télémétrie
+  otlp/internal:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4319
+  windows_event_log/security:
+    start_at: end
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark) : à la relance, reprise au
+    #   dernier événement lu au lieu de la fin du journal (perte au plantage, 8.11)
+    storage: file_storage/bookmarks
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 5s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Security">
+          <Select Path="Security">
+            *[System[(
+              EventID=12 or EventID=13 or EventID=1100 or EventID=1102 or
+              EventID=4608 or EventID=4610 or EventID=4611 or EventID=4614 or
+              EventID=4622 or EventID=4624 or EventID=4626 or EventID=4627 or
+              EventID=4634 or EventID=4647 or EventID=4648 or EventID=4649
+            )]]
+          </Select>
+
+          <Select Path="Security">
+            *[System[(
+              (EventID &gt;= 4656 and EventID &lt;= 4658) or
+              EventID=4660 or EventID=4662 or EventID=4663 or EventID=4670 or
+              (EventID &gt;= 4672 and EventID &lt;= 4675) or
+              EventID=4688 or EventID=4689 or EventID=4697 or EventID=4698
+            )]]
+          </Select>
+
+
+          <Select Path="Security">
+            *[System[(
+              (EventID &gt;= 4702 and EventID &lt;= 4707) or
+              (EventID &gt;= 4713 and EventID &lt;= 4720) or
+              EventID=4722 or EventID=4735 or EventID=4737 or EventID=4739 or
+              EventID=4740
+            )]]
+          </Select>
+
+
+          <Select Path="Security">
+            *[System[(
+              (EventID &gt;= 4767 and EventID &lt;= 4774) or
+              EventID=4779 or EventID=4782 or EventID=4793 or EventID=4794 or
+              EventID=4798 or EventID=4799 or EventID=4800 or EventID=4826
+            )]]
+          </Select>
+
+
+          <Select Path="Security">
+            *[System[(
+              (EventID &gt;= 4864 and EventID &lt;= 4867) or
+              EventID=4902 or
+              (EventID &gt;= 4904 and EventID &lt;= 4906) or
+              EventID=4908 or EventID=4912 or
+              (EventID &gt;= 4944 and EventID &lt;= 4954) or
+              EventID=4958 or EventID=4964 or EventID=4985
+            )]]
+          </Select>
+
+
+          <Select Path="Security">
+            *[System[(
+              EventID=5024 or EventID=5027 or EventID=5030 or EventID=5032 or
+              EventID=5035 or EventID=5037 or EventID=5136 or
+              (EventID &gt;= 5138 and EventID &lt;= 5141) or
+              EventID=5144 or EventID=5145 or EventID=5168 or EventID=5178
+            )]]
+          </Select>
+
+
+          <Select Path="Security">
+            *[System[(
+              (EventID &gt;= 5376 and EventID &lt;= 5378) or
+              EventID=5632 or EventID=5633 or EventID=6144 or EventID=6145 or
+              EventID=6281 or EventID=6410 or EventID=6416 or EventID=6419 or
+              EventID=6424
+            )]]
+          </Select>
+
+          <!-- 2026-12-11 : EventID absents de la liste, constatés par le test des récepteurs
+               (windows/agent-test) : 4616 heure système modifiée, 4625 échec d'ouverture de session,
+               4699-4701 tâche planifiée supprimée / activée / désactivée, 4723-4734 gestion des comptes et
+               groupes locaux (mot de passe changé / réinitialisé, compte désactivé / supprimé, membre
+               ajouté / retiré d'un groupe, groupe créé / supprimé), 4738 compte modifié, 4907 audit (SACL)
+               d'un objet modifié. -->
+          <Select Path="Security">
+            *[System[(
+              EventID=4616 or EventID=4625 or
+              (EventID &gt;= 4699 and EventID &lt;= 4701) or
+              (EventID &gt;= 4723 and EventID &lt;= 4734) or
+              EventID=4738 or EventID=4907
+            )]]
+          </Select>
+
+          <!-- 2026-12-04 : règle 3 de filter/security déplacée ici. 4648 (connexion avec identifiants explicites)
+               émis par taskhost.exe, à ses deux emplacements standard (System32, SysWOW64). Comme l'ancienne
+               règle, taskhostw.exe (Windows 10 et suivants) n'est PAS écarté : l'ajouter ici si c'est voulu. -->
+          <Suppress Path="Security">
+            *[System[(EventID=4648)]] and
+            *[EventData[Data[@Name='ProcessName']='C:\Windows\System32\taskhost.exe' or
+                        Data[@Name='ProcessName']='C:\Windows\SysWOW64\taskhost.exe']]
+          </Suppress>
+
+          <!-- 2026-12-04 : règle 6 de filter/security déplacée ici. 4657 (valeur de registre modifiée) :
+               ne garder que OperationType %%1904 (créée), %%1905 (modifiée), %%1906 (supprimée). -->
+          <Suppress Path="Security">
+            *[System[(EventID=4657)]] and
+            *[EventData[Data[@Name='OperationType']!='%%1904' and
+                        Data[@Name='OperationType']!='%%1905' and
+                        Data[@Name='OperationType']!='%%1906']]
+          </Suppress>
+        </Query>
+      </QueryList>
+    # ⚠ la ligne « … EventID=6424 » touche le bord droit de la photo : vérifier qu'elle ne continue pas.
+
+  windows_event_log/setup:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Setup">
+          <Select Path="Setup">
+            *[System[(
+              EventID=2 or EventID=13 or EventID=1009
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/system:
+    start_at: end
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark) : à la relance, reprise au
+    #   dernier événement lu au lieu de la fin du journal (perte au plantage, 8.11)
+    storage: file_storage/bookmarks
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="System">
+          <Select Path="System">
+            *[System[(
+              EventID=41 or EventID=104 or EventID=1001 or EventID=1074 or
+              EventID=1085 or EventID=1125 or EventID=1127 or EventID=1129 or
+              EventID=4621 or EventID=6008 or
+              (EventID &gt;= 7022 and EventID &lt;= 7024) or
+              EventID=7045
+            )]]
+            <!-- 2026-12-11 : 7045 (nouveau service installé) ajouté, constaté absent par le test des récepteurs. -->
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/windows_powershell:
+    channel: Windows PowerShell
+    start_at: end
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark) : à la relance, reprise au
+    #   dernier événement lu au lieu de la fin du journal (perte au plantage, 8.11)
+    storage: file_storage/bookmarks
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/program_inventory:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    # CORRIGÉ : « Program-Inventor » (capture) -> Program-Inventory, nom réel du journal
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Application-Experience/Program-Inventory">
+          <Select Path="Microsoft-Windows-Application-Experience/Program-Inventory">
+            *[System[(
+              EventID=800 or
+              (EventID &gt;= 903 and EventID &lt;= 908)
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/auth_policy_dc:
+    channel: Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/protected_user_dc:
+    channel: Microsoft-Windows-Authentication/ProtectedUserFailures-DomainController
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/bits:
+    channel: Microsoft-Windows-Bits-Client/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/capi2:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    # CORRIGÉ : les EventID 3001-3004, 3010, 3023 (copiés de codeintegrity) n'existent pas dans CAPI2.
+    #   11 = échec de construction de chaîne de certificats, 70 = accès à une clé privée,
+    #   90 = objets X509 consultés lors de la construction de chaîne. CAPI2/Operational est désactivé par
+    #   défaut : l'activer par GPO ou « wevtutil sl Microsoft-Windows-CAPI2/Operational /e:true ».
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-CAPI2/Operational">
+          <Select Path="Microsoft-Windows-CAPI2/Operational">
+            *[System[(
+              EventID=11 or EventID=70 or EventID=90
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/codeintegrity:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-CodeIntegrity/Operational">
+          <Select Path="Microsoft-Windows-CodeIntegrity/Operational">
+            *[System[(
+              (EventID &gt;= 3001 and EventID &lt;= 3004) or
+              EventID=3010 or EventID=3023
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/dhcp:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Dhcp-Client/Operational">
+          <Select Path="Microsoft-Windows-Dhcp-Client/Operational">
+            *[System[(
+              EventID=50013
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/driverframework:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-DriverFrameworks-UserMode/Operational">
+          <Select Path="Microsoft-Windows-DriverFrameworks-UserMode/Operational">
+            *[System[(
+              EventID=2004
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/forwarding:
+    channel: Microsoft-Windows-Forwarding/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/kernel_pnp:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Kernel-PnP/Configuration">
+          <Select Path="Microsoft-Windows-Kernel-PnP/Configuration">
+            *[System[(
+              EventID=400 or EventID=410
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/lsa:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-LSA/Operational">
+          <Select Path="Microsoft-Windows-LSA/Operational">
+            *[System[(
+              EventID=300
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/networkprofile:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational">
+          <Select Path="Microsoft-Windows-NetworkProfile/Operational">
+            *[System[(
+              EventID=10000 or EventID=10001
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/ntlm:
+    channel: Microsoft-Windows-NTLM/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/powershell_operational:
+    channel: Microsoft-Windows-PowerShell/Operational
+    start_at: end
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark) : à la relance, reprise au
+    #   dernier événement lu au lieu de la fin du journal (perte au plantage, 8.11)
+    storage: file_storage/bookmarks
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/dsc:
+    channel: Microsoft-Windows-PowerShell-DesiredStateConfiguration-FileDownloadManager/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/smbserver_audit:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-SMBServer/Audit">
+          <Select Path="Microsoft-Windows-SMBServer/Audit">
+            *[System[(
+              EventID=3000
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/smartcard:
+    channel: Microsoft-Windows-SmartCard-Audit/Authentication
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/smbclient_operational:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    # CORRIGÉ : espace retiré en tête du chemin SMBClient/Operational (journal introuvable sinon)
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-SMBClient/Operational">
+          <Select Path="Microsoft-Windows-SMBClient/Operational">
+            *[System[(
+              EventID=30622 or EventID=30624
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/smbclient_security:
+    channel: Microsoft-Windows-SMBClient/Security
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/smbserver_security:
+    channel: Microsoft-Windows-SMBServer/Security
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/taskscheduler:
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark), envoi synchrone (logs/critiques)
+    storage: file_storage/bookmarks
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-TaskScheduler/Operational">
+          <Select Path="Microsoft-Windows-TaskScheduler/Operational">
+            *[System[(
+              EventID=106 or EventID=129 or EventID=141 or EventID=142 or
+              EventID=200 or EventID=201
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/ts_remote:
+    channel: Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark), envoi synchrone (logs/critiques)
+    storage: file_storage/bookmarks
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/tpm:
+    # CORRIGÉ : Microsoft-Windows-TPM-WMI est un fournisseur (pas un journal) qui écrit dans System :
+    #   on lit System filtré sur ce fournisseur.
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="System">
+          <Select Path="System">
+            *[System[Provider[@Name='Microsoft-Windows-TPM-WMI']]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  # CORRIGÉ : windows_event_log/usbhub3 désactivé. Microsoft-Windows-USB-USBHUB3-Analytic est un journal
+  #   « Analytic » : pas d'abonnement en temps réel (EvtSubscribe), il ne remontait rien.
+  #   Les branchements de périphériques USB sont couverts par kernel_pnp (400/410) et driverframework (2004).
+  # windows_event_log/usbhub3:
+  #   channel: Microsoft-Windows-USB-USBHUB3-Analytic
+  #   start_at: end
+  #   include_log_record_original: true
+  #   ignore_channel_errors: true
+
+  windows_event_log/windowsupdate:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-WindowsUpdateClient/Operational">
+          <Select Path="Microsoft-Windows-WindowsUpdateClient/Operational">
+            *[System[(
+              EventID=19 or EventID=20 or EventID=24 or EventID=25 or
+              EventID=31 or EventID=34 or EventID=35
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/wmi:
+    channel: Microsoft-Windows-WMI-Activity/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/firewall:
+    channel: Microsoft-Windows-Windows Firewall With Advanced Security/Firewall
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/printservice:
+    channel: Microsoft-Windows-PrintService/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/defender:
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark), envoi synchrone (logs/critiques)
+    storage: file_storage/bookmarks
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Windows Defender/Operational">
+          <Select Path="Microsoft-Windows-Windows Defender/Operational">
+            *[System[(
+              EventID=5001 or EventID=5010 or EventID=5012
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+processors:
+  # 2026-12-13 : ressource des métriques de flux (connecteur count/flow) : dataset otelflow (dashboard Grafana
+  #   « Chaîne Windows : agent → Splunk »), envoyées à la gateway par l'exportateur des logs
+  transform/flow:
+    error_mode: ignore
+    metric_statements:
+      - context: resource
+        statements:
+          - set(attributes["data_stream.dataset"], "otelflow")
+          - delete_key(attributes, "tags")
+  # 2026-12-04 : processeur « attributes » supprimé. Ses valeurs sont fixes pour le poste : elles décrivent
+  #   l'émetteur, pas l'événement. tags et environment sont passés dans resource/agent (une fois
+  #   par lot au lieu d'une fois par événement) ; host.name et agent.type y étaient déjà (doublons retirés).
+  #   Dans Elasticsearch (relais) : resource.attributes.tags… au lieu de attributes.tags…
+
+
+  # 2026-12-18 : processeur attributes/elasticsearch RETIRÉ (data_stream.*, event.dataset) : la destination
+  #   Elasticsearch est décidée par Logstash (pool1-gw_kafka_in), plus par l'agent ni par la gateway.
+
+  # Émetteur (attributs de RESSOURCE, communs à tous les événements du poste) : identité du poste et de l'agent,
+  #   classification. La gateway lit host.name et agent.* ici.
+  resource/agent:
+    attributes:
+      - { key: host.name,       value: "${env:COMPUTERNAME}",               action: upsert }
+      - { key: agent.type,      value: otelcol-contrib,                      action: upsert }
+      - { key: agent.name,      value: "${env:COMPUTERNAME}",               action: upsert }
+      # 2026-12-18 : agent.id propre au poste = host.id (MachineGuid, posé par resource_detection) ; avant : valeur fixe
+      - { key: agent.id,        from_attribute: host.id,                     action: upsert }
+      - { key: agent.version,   value: 0.167.0,                              action: upsert }
+      - { key: tags,            value: "GDPR,GDPR_DP0",                      action: insert }   # ⚠ « DP0 » (zéro) ou « DPO » (lettre) ?
+      - { key: environment,     value: "DEV",                                action: insert }
+      # 2026-12-18 : localisation (collecte multi-régions). Valeurs par variables d'environnement du poste (GPO / MSI) :
+      #   OTEL_REGION (code région, ex. eu-west), OTEL_COUNTRY (code pays ISO, ex. FR) ; lab par défaut : lab / FR.
+      - { key: host.region,     value: "${env:OTEL_REGION:-lab}",            action: upsert }
+      - { key: host.country,    value: "${env:OTEL_COUNTRY:-FR}",            action: upsert }
+      - { key: agent.region,    value: "${env:OTEL_REGION:-lab}",            action: upsert }
+
+  # 2026-12-18 : processeur batch RETIRÉ : il confirmait la réception avant l'envoi (bookmark avancé, lot perdu au
+  #   plantage). Les lots sont faits dans la file de l'exportateur otlp_http/gw_a (sending_queue.batch).
+
+  # 2026-12-18 (captures) : limite mémoire stricte pour ne jamais impacter le poste
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 384                # plafond dur pour tout le processus otelcol
+    spike_limit_mib: 64           # rejet temporaire (backpressure) dès 320 Mio (384 - 64)
+
+  # 2026-12-18 (captures) : détection de l'OS et du nom DNS/NetBIOS du poste. Placé AVANT resource/agent, qui
+  #   impose ensuite host.name = COMPUTERNAME (même nom qu'avant : event_uid et host Splunk inchangés).
+  resource_detection:            # nom actuel (« resourcedetection » : ancien nom, déprécié en 0.166)
+    detectors: [system, env]
+    # 2026-12-18 : host.id = identifiant unique de la machine (MachineGuid sous Windows) : distingue deux postes de
+    #   même nom (plusieurs régions) ; repris dans agent.id par resource/agent
+    system:
+      resource_attributes:
+        host.id: { enabled: true }
+
+  filter/security:
+    error_mode: ignore
+
+    logs:
+      log_record:
+
+        # 2026-12-11 : règles réécrites sur le body (champs décodés par le récepteur) au lieu du XML
+        #   (attributes["log.record.original"]). Test windows/agent-test/filter-compare : les règles XML
+        #   - 4 et 5 ne supprimaient JAMAIS rien : Windows écrit <Data Name='TargetUserName'> (guillemets simples) ;
+        #   - 2 supprimait aussi un 4688 dont seule la LIGNE DE COMMANDE cite brkrprcs64.exe, et laissait passer
+        #     le chemin en majuscules ; un <EventID Qualifiers='0'> ou l'absence de XML les rendaient inopérantes.
+        #   Sur le body : 10 cas pièges sur 10 corrects, coût CPU négligeable (XML : +5,5 µs par événement).
+        #   « \\z » = fin du texte (« $$ » serait réduit à « $ » par le collecteur).
+
+        # 2 - DROP 4688 + SYMANTEC : nom du NOUVEAU processus, fin du chemin, sans distinction de casse.
+        #   Reste ici : le chemin contient le numéro de version de Symantec, une requête Windows ne compare
+        #   que des valeurs exactes (ni regex, ni « contient »).
+        - body["event_id"]["id"] == 4688 and IsMatch(body["event_data"]["NewProcessName"], "(?i)\\\\brkrprcs64\\.exe$")
+
+        # 3 - DROP 4648 + TASKHOST : déplacée le 2026-12-04 dans la requête du récepteur windows_event_log/security
+        #   (<Suppress> sur ProcessName).
+
+        # 4 - DROP 4624 MACHINE ACCOUNT : TargetUserName finit par $ (impossible dans une requête Windows).
+        - body["event_id"]["id"] == 4624 and IsMatch(body["event_data"]["TargetUserName"], "\\$\\z")
+
+        # 5 - DROP 4799 MACHINE ACCOUNT
+        - body["event_id"]["id"] == 4799 and IsMatch(body["event_data"]["TargetUserName"], "\\$\\z")
+
+        # 6 - EVENT 4657 : déplacée le 2026-12-04 dans la requête du récepteur windows_event_log/security
+        #   (<Suppress> sur OperationType) : l'événement n'est plus lu ni rendu par l'agent.
+
+  # CORRIGÉ : filter/usbhub3 désactivé avec son récepteur. Sa 1re règle supprime tout ce qui n'est pas l'EventID 43 :
+  #   s'il est réactivé, il ne doit être que dans le pipeline du récepteur usbhub3, jamais dans un pipeline commun.
+  # filter/usbhub3:
+  #   error_mode: ignore
+  #   logs:
+  #     log_record:
+  #       - not (
+  #           IsMatch(attributes["log.record.original"], "<EventID>43</EventID>")
+  #         )
+  #       - IsMatch(attributes["log.record.original"], "<EventID>43</EventID>")
+  #         and
+  #         not(
+  #           IsMatch(attributes["log.record.original"], "USB Mass Storage Device")
+  #         )
+
+  # 2026-12-07 : transform/snr de retour sur l'AGENT (la gateway ne fait plus que relayer, otel-gateway/gateway.yaml).
+  #   Ligne au format Snare MSWinEventLog (15 champs séparés par des tabulations) + host.name, log.channel, event.code,
+  #   event.provider, event.record_id, event.keywords. Lit le body décodé par le récepteur (pas le XML brut).
+  #   Seulement pour les événements Windows (conditions). Valeurs de secours en cascade : chaque « set … where X == nil »
+  #   ne s'applique que si les précédents n'ont rien trouvé ; cache = mémoire de travail, non exportée.
+  # 2026-12-18 : transform/snr remplacé par transform/snare (captures d'écran). Ligne Snare (15 champs, tabulation) :
+  #   1 poste, 2 MSWinEventLog, 3 criticité, 4 journal, 5 n° d'enregistrement, 6 date, 7 EventID, 8 source,
+  #   9 DOMAINE\utilisateur (TargetUserName, sinon SubjectUserName), 10 N/A, 11 type d'événement (keywords),
+  #   12 ordinateur, 13 catégorie (tâche), 14 (vide), 15 message. Valeur absente : « - ».
+  transform/snare:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - IsMap(body) and body["channel"] != nil and body["event_id"] != nil
+        statements:
+          # Dates dans cache
+          - set(cache["date2"], FormatTime(time, "%a %b %e %H:%M:%S %Y")) where time_unix_nano > 0
+          - set(cache["date2"], FormatTime(observed_time, "%a %b %e %H:%M:%S %Y")) where cache["date2"] == nil
+          - set(cache["date2"], FormatTime(Time(body["system_time"], "%Y-%m-%dT%H:%M:%S.%fZ"), "%a %b %d %H:%M:%S %Y")) where IsMap(body) and IsString(body["system_time"])
+
+          # message : texte rendu, sinon message brut ; tabulations et retours à la ligne -> une espace
+          - set(cache["message"], body["rendering_info"]["message"]) where IsString(body["rendering_info"]["message"])
+          - set(cache["message"], body["message"]) where cache["message"] == nil and IsString(body["message"])
+          - replace_pattern(cache["message"], "[\\r\\n\\t]+", " ") where cache["message"] != nil
+
+          # Extraction et valeurs par défaut dans cache
+          - set(cache["computer"], body["computer"])
+          - set(cache["computer"], "-") where cache["computer"] == nil
+          - set(cache["channel"], body["channel"]) where body["channel"] != nil
+          - set(cache["channel"], "-") where cache["channel"] == nil
+          - set(cache["recordid"], String(body["record_id"])) where body["record_id"] != nil
+          - set(cache["recordid"], "-") where cache["recordid"] == nil
+          - set(cache["eventid"], String(body["event_id"]["id"])) where body["event_id"]["id"] != nil
+          - set(cache["eventid"], "-") where cache["eventid"] == nil
+          - set(cache["provider"], body["provider"]["name"]) where body["provider"]["name"] != nil
+          - set(cache["provider"], "-") where cache["provider"] == nil
+
+          # 1. Priorité à rendering_info.keywords (premier élément si liste, sinon valeur directe), puis keywords
+          - set(cache["keywords"], body["rendering_info"]["keywords"][0]) where IsList(body["rendering_info"]["keywords"]) and Len(body["rendering_info"]["keywords"]) > 0
+          - set(cache["keywords"], body["rendering_info"]["keywords"]) where IsString(body["rendering_info"]["keywords"])
+          - set(cache["keywords"], body["keywords"][0]) where cache["keywords"] == nil and IsList(body["keywords"]) and Len(body["keywords"]) > 0
+          - set(cache["keywords"], body["keywords"]) where cache["keywords"] == nil and IsString(body["keywords"])
+          - set(cache["keywords"], "-") where cache["keywords"] == nil
+
+          # 1. Priorité au texte rendu de la tâche (ex : « Logon ») ; nom de tâche du récepteur parfois faux : 9.23
+          - set(cache["task"], body["rendering_info"]["task"]) where IsMap(body["rendering_info"]) and IsString(body["rendering_info"]["task"]) and body["rendering_info"]["task"] != ""
+          - set(cache["task"], String(body["task"])) where cache["task"] == nil and body["task"] != nil and String(body["task"]) != "" and String(body["task"]) != "0"
+          - set(cache["task"], "-") where cache["task"] == nil
+
+          # Utilisateur : 1. couple Target (utilisateur cible)
+          - set(cache["domain"], body["event_data"]["TargetDomainName"]) where IsMap(body) and IsMap(body["event_data"]) and IsString(body["event_data"]["TargetUserName"]) 
+            and body["event_data"]["TargetUserName"] != "-" and body["event_data"]["TargetUserName"] != ""
+          - set(cache["user"], body["event_data"]["TargetUserName"]) where IsMap(body) and IsMap(body["event_data"]) and IsString(body["event_data"]["TargetUserName"]) 
+            and body["event_data"]["TargetUserName"] != "-" and body["event_data"]["TargetUserName"] != ""
+          # 2. Repli sur le couple Subject (utilisateur émetteur) UNIQUEMENT si cache["user"] est encore vide
+          - set(cache["domain"], body["event_data"]["SubjectDomainName"]) where cache["user"] == nil and IsMap(body) and IsMap(body["event_data"]) 
+            and IsString(body["event_data"]["SubjectUserName"]) and body["event_data"]["SubjectUserName"] != "-" and body["event_data"]["SubjectUserName"] != ""
+          - set(cache["user"], body["event_data"]["SubjectUserName"]) where cache["user"] == nil and IsMap(body) and IsMap(body["event_data"]) 
+            and IsString(body["event_data"]["SubjectUserName"]) and body["event_data"]["SubjectUserName"] != "-" and body["event_data"]["SubjectUserName"] != ""
+          # 3. Valeur par défaut « - » si aucun utilisateur valide n'a été trouvé
+          - set(cache["domain"], "-") where cache["domain"] == nil or cache["domain"] == ""
+          - set(cache["user"], "-") where cache["user"] == nil or cache["user"] == ""
+
+          # 4. Écriture finale dans body
+          - set(body["user.domain"], cache["domain"])
+          - set(body["user.name"], cache["user"])
+          - set(attributes["date2"], cache["date2"])
+          - set(body["keywords"], cache["keywords"]) where cache["keywords"] != nil
+          # 2026-12-18 : message complet (texte rendu en priorité), sans retours à la ligne ni tabulations, dans le body
+          #   (fait jusqu'ici par la gateway ; le body.message du récepteur est coupé pour Security)
+          - set(body["message"], cache["message"]) where cache["message"] != nil and cache["message"] != ""
+
+          # Champs de l'événement en attributs (lus par la gateway : event_uid, comptage par journal, Splunk)
+          - set(attributes["host.name"],       cache["computer"])
+          - set(attributes["event.channel"],     cache["channel"])
+          - set(attributes["event.code"],      cache["eventid"])
+          - set(attributes["event.provider"],  cache["provider"])
+          - set(attributes["event.record_id"], cache["recordid"])
+          - set(attributes["event.keywords"],  cache["keywords"])
+
+          # Empreinte de l'événement event.fingerprint (même formule que la gateway, 3.6 ; event_fingerprint avant le 18/12)
+          - set(attributes["event.fingerprint"], SHA256(Concat(["|[attributes][event.record_id]|", String(cache["recordid"]), "|[attributes][log.channel]|", String(cache["channel"]), "|[body][structured][system_time]|", String(body["system_time"]), "|[resource][attributes][host.name]|", String(resource.attributes["host.name"]), "|"], ""))) where cache["recordid"] != "-" and cache["channel"] != "-" and IsMap(body) and body["system_time"] != nil and resource.attributes["host.name"] != nil
+
+          # Écriture unique dans attributes["snr"] pour le transport OTLP vers la gateway
+          - set(attributes["snr"], Concat([String(cache["computer"]), "MSWinEventLog", "1", String(cache["channel"]), String(cache["recordid"]), String(cache["date2"]), String(cache["eventid"]), String(cache["provider"]), Concat([String(cache["domain"]), "\\", String(cache["user"])], ""), "N/A", String(cache["keywords"]), String(cache["computer"]), String(cache["task"]), "", cache["message"]], "\t"))
+
+  # 2026-12-04 : transform/clean_message supprimé (le message est nettoyé dans transform/snr, avant la ligne snr).
+
+
+# ============================================================================================================
+# À PARTIR D'ICI : NON VISIBLE SUR LES CAPTURES. Exporters, extensions et télémétrie de l'agent du lab.
+# 2026-12-07 : une seule gateway (architecture retenue) ; la gateway B (Logstash HTTP) est abandonnée :
+#   otlp_http/gw_a -> otel-gateway:4318 (HTTPS) -> Kafka (windows-eventlog) -> Logstash -> logs-windowseventlogreceiver_gw_kafka.otel-default
+# TLS côté serveur (CA du lab) + jeton bearer (C:\otelcol-contrib\gw.token), aucun certificat client.
+# filter/usbhub3 reste désactivé (sa 1re règle viderait un pipeline commun).
+# ============================================================================================================
+# 2026-12-13 : événements ENVOYÉS à la gateway, par journal (event.channel, posé par transform/snare) ; les événements
+#   LUS par journal viennent de la télémétrie interne (otelcol_receiver_accepted_log_records par récepteur).
+connectors:
+  count/flow:
+    logs:
+      otelflow.agent.sent_log_records:
+        description: Événements transmis à l'exportateur vers la gateway, par journal
+        attributes:
+          - key: event.channel            # 2026-12-18 : log.channel renommé event.channel
+            default_value: inconnu
+
+extensions:
+  # 2026-12-18 (captures) : persistance du curseur de lecture Windows (bookmarks) des 7 journaux critiques, SEULE
+  #   écriture disque de l'agent (la file d'envoi est en mémoire). Remplace file_storage/agent. Captures : D:\otel165\data\queue.
+  file_storage/bookmarks:
+    directory: C:\otelcol-contrib\data\queue
+    create_directory: true
+    compaction:
+      on_start: true
+      on_rebound: true            # indispensable sur les portables qui redémarrent rarement
+      directory: C:\otelcol-contrib\data\queue\compaction
+  bearertokenauth/gw:
+    scheme: Bearer
+    filename: C:\otelcol-contrib\gw.token
+
+exporters:
+  # 2026-12-18 : exportateur debug RETIRÉ (agent-gw.log atteignait 803 Mo). Pour inspecter de nouveau les événements,
+  #   le remettre ici et dans les pipelines logs :
+  #   debug: { verbosity: detailed, sampling_initial: 20, sampling_thereafter: 100 }
+  # 2026-12-11 : OTLP HTTP au lieu de gRPC. En gRPC, la gateway refuse tout message de plus de 4 Mio (ResourceExhausted,
+  #   erreur permanente : le lot entier est abandonné sans nouvel essai) ; un lot de ~60 événements 4104 (ScriptBlockText)
+  #   suffisait à perdre aussi les autres événements du lot. En HTTP, la limite côté gateway est max_request_body_size.
+  otlp_http/gw_a:
+    endpoint: https://192.168.139.138:4318          # le chemin /v1/logs est ajouté par l'exportateur
+    tls: &tls
+      ca_file: C:\otelcol-contrib\ca.crt
+      server_name_override: otel-gateway.orb.local
+    auth: { authenticator: bearertokenauth/gw }
+    compression: zstd
+    # 2026-12-18 : UN SEUL exportateur pour tous les journaux. File en RAM uniquement (aucune écriture disque),
+    #   plafonnée à 100 Mio (données en attente, non compressées), lots de 500 à 1 000 événements faits DANS la file.
+    #   wait_for_result : chaque récepteur attend que SON lot soit confirmé par la gateway (après écriture dans Kafka)
+    #   avant de lire la suite -> le bookmark n'avance qu'une fois l'envoi fait : rien n'est perdu au plantage
+    #   (reprise au bookmark, doublons possibles). Les lectures de plusieurs récepteurs sont regroupées dans un même
+    #   envoi HTTP. File pleine ou gateway en panne : lecture en pause (retry_on_failure des récepteurs), les événements
+    #   restent dans le journal Windows (à agrandir par GPO).
+    sending_queue:
+      enabled: true
+      wait_for_result: true
+      block_on_overflow: true      # file pleine : le récepteur attend une place (reprise immédiate) au lieu d'un refus
+      sizer: bytes
+      queue_size: 104857600        # 100 Mio
+      num_consumers: 4
+      batch:
+        flush_timeout: 1s          # envoi au plus tard 1 s après le premier événement en attente
+        min_size: 500
+        max_size: 1000
+        sizer: items
+    retry_on_failure: { enabled: true, max_elapsed_time: 0 }
+
+service:
+  extensions: [file_storage/bookmarks, bearertokenauth/gw]
+  pipelines:
+    logs/security:
+      receivers: [windows_event_log/security]
+      processors: [memory_limiter, resource_detection, filter/security, resource/agent, transform/snare]   # lots : file de l'exportateur
+      exporters: [otlp_http/gw_a, count/flow]
+    # logs/usbhub3 : désactivé (voir windows_event_log/usbhub3)
+    logs/autres:
+      receivers:
+        - windows_event_log/system                   # critique (bookmark)
+        - windows_event_log/windows_powershell       # critique (bookmark)
+        - windows_event_log/powershell_operational   # critique (bookmark)
+        - windows_event_log/taskscheduler            # critique (bookmark)
+        - windows_event_log/ts_remote                # critique (bookmark)
+        - windows_event_log/defender                 # critique (bookmark)
+        - windows_event_log/setup
+        - windows_event_log/program_inventory
+        - windows_event_log/auth_policy_dc
+        - windows_event_log/protected_user_dc
+        - windows_event_log/bits
+        - windows_event_log/capi2
+        - windows_event_log/codeintegrity
+        - windows_event_log/dhcp
+        - windows_event_log/driverframework
+        - windows_event_log/forwarding
+        - windows_event_log/kernel_pnp
+        - windows_event_log/lsa
+        - windows_event_log/networkprofile
+        - windows_event_log/ntlm
+        - windows_event_log/dsc
+        - windows_event_log/smbserver_audit
+        - windows_event_log/smartcard
+        - windows_event_log/smbclient_operational
+        - windows_event_log/smbclient_security
+        - windows_event_log/smbserver_security
+        - windows_event_log/tpm
+        - windows_event_log/windowsupdate
+        - windows_event_log/wmi
+        - windows_event_log/firewall
+        - windows_event_log/printservice
+      processors: [memory_limiter, resource_detection, resource/agent, transform/snare]   # lots : file de l'exportateur
+      exporters: [otlp_http/gw_a, count/flow]
+    # 2026-12-13 : comptage du flux (connecteur count/flow) -> gateway (/v1/metrics) -> Elasticsearch (otelflow)
+    metrics/flow:
+      receivers: [count/flow]
+      processors: [transform/flow]
+      exporters: [otlp_http/gw_a]
+    # 2026-12-18 (captures) : télémétrie interne de l'agent (récepteur local 4319) -> gateway -> Elasticsearch
+    metrics/internal:
+      receivers: [otlp/internal]
+      processors: [memory_limiter]
+      exporters: [otlp_http/gw_a]
+  telemetry:
+    # 2026-12-13 : télémétrie interne envoyée à Elasticsearch par les gateways (intégration Kibana « OpenTelemetry
+    #   Collector Internal Telemetry », dataset collectortelemetry) : événements lus, envoyés, en échec, file, mémoire.
+    resource:
+      attributes:
+        - { name: data_stream.dataset, value: collectortelemetry }
+        - { name: host.name, value: "${env:COMPUTERNAME}" }
+        - { name: service.instance.id, value: "${env:COMPUTERNAME}" }
+    logs:
+      level: info
+    metrics:
+      level: normal          # 2026-12-13 : basic -> normal (taille de la file d'envoi, détail par composant)
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8899
+        # 2026-12-18 (captures) : vers le récepteur local otlp/internal (127.0.0.1:4319) ; la gateway la reçoit par
+        #   l'exportateur des logs (TLS + jeton), pipeline metrics/internal
+        - periodic:
+            interval: 60000
+            exporter:
+              otlp:
+                protocol: http/protobuf
+                endpoint: http://127.0.0.1:4319
+```
+
+**Variante 2 : WEC** (`configotel-agent-wec.yml`, 24 récepteurs) :
+
+```yaml
+# VARIANTE 2 : WEC (transposition des abonnements WEC-01/02/03 nettoyés, windows/wec/*.xml) — généré le 2026-12-24 par windows/wec/build_agent_variants.py à partir de windows/configotel-win-modif.yml.
+# Processeurs, exportateur, extensions et télémétrie identiques à la config actuelle ; seuls les récepteurs changent.
+receivers:
+  # 2026-12-18 (captures) : récepteur dédié à la télémétrie interne de l'agent (service.telemetry ci-dessous),
+  #   transmise à la gateway par l'exportateur des logs (pipeline metrics/internal) : plus de jeton dans la télémétrie
+  otlp/internal:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4319
+  windows_event_log/security:
+    # WEC : WEC-01/02/03 (Security)
+    # Les règles de filter/security (pipeline logs/security) s'appliquent toujours après la lecture :
+    # 4688 brkrprcs64.exe, 4624 et 4799 des comptes machine (…$).
+    start_at: end
+    storage: file_storage/bookmarks          # critique : curseur de lecture persistant
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 5s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Security">
+          <!-- WEC-01 q2,6,8,16,17,19,20,23,25 / WEC-02 q3,4,6,7,10,13-15,20,23,25,28-30,32 / WEC-03 q0,2 -->
+          <Select Path="Security">
+            *[System[(
+              EventID=1100 or EventID=1102 or EventID=4608 or EventID=4610 or
+              EventID=4611 or EventID=4614 or EventID=4621 or EventID=4622 or
+              EventID=4624 or EventID=4625 or EventID=4627 or EventID=4634 or
+              EventID=4656 or EventID=4658 or EventID=4660 or EventID=4663 or
+              EventID=4670 or EventID=4673 or EventID=4674
+            )]]
+          </Select>
+          <Select Path="Security">
+            *[System[(
+              EventID=4688 or EventID=4689 or
+              (EventID &gt;= 4697 and EventID &lt;= 4707) or
+              (EventID &gt;= 4713 and EventID &lt;= 4720) or
+              (EventID &gt;= 4722 and EventID &lt;= 4735) or
+              (EventID &gt;= 4737 and EventID &lt;= 4773) or
+              EventID=4776 or
+              (EventID &gt;= 4778 and EventID &lt;= 4782) or
+              EventID=4793 or EventID=4794 or EventID=4798 or EventID=4799 or
+              EventID=4817 or EventID=4826
+            )]]
+          </Select>
+          <Select Path="Security">
+            *[System[(
+              (EventID &gt;= 4864 and EventID &lt;= 4867) or
+              EventID=4902 or
+              (EventID &gt;= 4904 and EventID &lt;= 4906) or
+              EventID=4908 or EventID=4912 or
+              (EventID &gt;= 4944 and EventID &lt;= 4954) or
+              (EventID &gt;= 4956 and EventID &lt;= 4958) or
+              EventID=4985 or EventID=5024 or EventID=5025 or
+              (EventID &gt;= 5027 and EventID &lt;= 5030) or
+              (EventID &gt;= 5032 and EventID &lt;= 5035) or
+              EventID=5037 or EventID=5038
+            )]]
+          </Select>
+          <Select Path="Security">
+            *[System[(
+              (EventID &gt;= 5136 and EventID &lt;= 5142) or
+              EventID=5144 or EventID=5145 or EventID=5168 or EventID=5376 or
+              EventID=5377 or EventID=5632 or EventID=5633 or EventID=6144 or
+              EventID=6145 or EventID=6281 or EventID=6410 or EventID=6416 or
+              (EventID &gt;= 6419 and EventID &lt;= 6424)
+            )]]
+          </Select>
+        </Query>
+        <Query Id="1" Path="Security">
+          <!-- WEC-02 q8 : sans les événements du compte SYSTEM (le Suppress ne vaut que pour cette requête) -->
+          <Select Path="Security">
+            *[System[(
+              EventID=4626 or EventID=4647 or EventID=4649 or EventID=4672 or
+              EventID=4675 or EventID=4774 or EventID=4775 or EventID=4777 or
+              (EventID &gt;= 4800 and EventID &lt;= 4803) or
+              EventID=4964 or EventID=5378
+            )]]
+          </Select>
+          <Suppress Path="Security">*[EventData[Data[1]='S-1-5-18']]</Suppress>
+        </Query>
+        <Query Id="2" Path="Security">
+          <!-- WEC-02 q9 (corrigée) : 4648 sauf taskhost.exe / taskhostw.exe -->
+          <Select Path="Security">
+            *[System[(
+              EventID=4648
+            )]]
+          </Select>
+          <Suppress Path="Security">
+            *[System[EventID=4648]] and
+            *[EventData[Data[@Name='ProcessName']='C:\Windows\System32\taskhost.exe' or
+                        Data[@Name='ProcessName']='C:\Windows\System32\taskhostw.exe' or
+                        Data[@Name='ProcessName']='C:\Windows\SysWOW64\taskhost.exe']]
+          </Suppress>
+        </Query>
+        <Query Id="3" Path="Security">
+          <!-- WEC-01 q13 : 4657 seulement pour valeur créée / modifiée / supprimée -->
+          <Select Path="Security">
+            *[System[(
+              EventID=4657
+            )]]
+          </Select>
+          <Suppress Path="Security">
+            *[System[EventID=4657]] and
+            *[EventData[Data[@Name='OperationType']!='%%1904' and
+                        Data[@Name='OperationType']!='%%1905' and
+                        Data[@Name='OperationType']!='%%1906']]
+          </Suppress>
+        </Query>
+        <Query Id="4" Path="Security">
+          <!-- WEC-02 q12 : 4662 accès à un objet AD (contrôleurs de domaine) -->
+          <Select Path="Security">
+            *[System[(
+              EventID=4662
+            ) and Task=14080]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/system:
+    # WEC : WEC-01 q12 / WEC-02 q0,5,17,23,24,26,28
+    start_at: end
+    storage: file_storage/bookmarks          # critique : curseur de lecture persistant
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="System">
+          <Select Path="System">
+            *[System[Provider[@Name='Service Control Manager'] and (
+              EventID=7022 or EventID=7023 or EventID=7024 or EventID=7026 or
+              EventID=7031 or EventID=7032 or EventID=7034 or EventID=7040 or
+              EventID=7045
+            )]]
+          </Select>
+          <Select Path="System">
+            *[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and Level=3 and (
+              EventID=219
+            )]]
+          </Select>
+          <Select Path="System">
+            *[System[Provider[@Name='Microsoft-Windows-GroupPolicy'] and Level=2 and (
+              EventID=1085 or EventID=1125 or EventID=1126 or EventID=1127 or
+              EventID=1129
+            )]]
+          </Select>
+          <Select Path="System">
+            *[System[Provider[@Name='Microsoft-Windows-Eventlog']]]
+          </Select>
+          <Select Path="System">
+            *[System[Provider[@Name='Microsoft-Windows-Kernel-General'] and (
+              EventID=12 or EventID=13
+            )]]
+          </Select>
+          <Select Path="System">
+            *[System[Provider[@Name='USER32'] and (
+              EventID=1074
+            )]]
+          </Select>
+          <Select Path="System">
+            *[System[(
+              EventID=16962 or EventID=16965 or EventID=16968 or EventID=16969
+            )]]
+          </Select>
+          <Select Path="System">
+            *[System[(
+              EventID=41 or EventID=1001 or EventID=6008
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/application:
+    # WEC : WEC-01 q14,21,22 / WEC-02 q11
+    # NOUVEAU : aucun récepteur Application aujourd'hui
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Application">
+          <Select Path="Application">
+            *[System[Provider[@Name='MsiInstaller'] and (
+              EventID=1022 or EventID=1033
+            )]]
+          </Select>
+          <Select Path="Application">
+            *[System[Provider[@Name='Application Error' or @Name='Application Hang'] and Level=2 and (
+              EventID=1000 or EventID=1002
+            )]]
+          </Select>
+          <Select Path="Application">
+            *[System[Provider[@Name='Windows Error Reporting'] and Level=4 and (
+              EventID=1001
+            )]]
+          </Select>
+          <Select Path="Application">
+            *[System[Provider[@Name='Audit-CVE'] and (
+              EventID=1
+            )]]
+          </Select>
+          <Select Path="Application">
+            *[System[Provider[@Name='Microsoft-Windows-User Profiles Service'] and (
+              EventID=1511 or EventID=1518
+            )]]
+          </Select>
+          <Select Path="Application">
+            *[System[Provider[@Name='Duo Security']]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/setup:
+    # WEC : WEC-01 q3,14
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Setup">
+          <Select Path="Setup">
+            *[System[Provider[@Name='Microsoft-Windows-Servicing'] and Level=0 and (
+              EventID=1009
+            )]]
+          </Select>
+          <Select Path="Setup">
+            *[System[Provider[@Name='Microsoft-Windows-Servicing'] and Level=0 and (
+              EventID=2
+            )]]
+            and *[UserData[CbsPackageChangeState[IntendedPackageState='Installed']]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/windows_powershell:
+    # WEC : WEC-02 q21
+    channel: Windows PowerShell
+    start_at: end
+    storage: file_storage/bookmarks          # critique : curseur de lecture persistant
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/powershell_operational:
+    # WEC : WEC-02 q21
+    channel: Microsoft-Windows-PowerShell/Operational
+    start_at: end
+    storage: file_storage/bookmarks          # critique : curseur de lecture persistant
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/dsc:
+    # WEC : WEC-02 q21
+    channel: Microsoft-Windows-PowerShell-DesiredStateConfiguration-FileDownloadManager/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/taskscheduler:
+    # WEC : WEC-01 q5
+    start_at: end
+    storage: file_storage/bookmarks          # critique : curseur de lecture persistant
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-TaskScheduler/Operational">
+          <Select Path="Microsoft-Windows-TaskScheduler/Operational">
+            *[System[Provider[@Name='Microsoft-Windows-TaskScheduler'] and (
+              EventID=102 or EventID=106 or EventID=129 or EventID=141 or
+              EventID=142 or EventID=200 or EventID=201
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/ts_lsm:
+    # WEC : WEC-01 q26
+    # NOUVEAU : ouvertures / fermetures de session RDP (21, 23, 24, 25…)
+    channel: Microsoft-Windows-TerminalServices-LocalSessionManager/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/rdpclient:
+    # WEC : WEC-01 q24
+    # NOUVEAU : connexions RDP sortantes
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-TerminalServices-RDPClient/Operational">
+          <Select Path="Microsoft-Windows-TerminalServices-RDPClient/Operational">
+            *[System[(
+              EventID=1024
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/wmi:
+    # WEC : WEC-01 q0
+    channel: Microsoft-Windows-WMI-Activity/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/windowsupdate:
+    # WEC : WEC-01 q3
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-WindowsUpdateClient/Operational">
+          <Select Path="Microsoft-Windows-WindowsUpdateClient/Operational">
+            *[System[Provider[@Name='Microsoft-Windows-WindowsUpdateClient'] and Level=2 and (
+              EventID=19 or EventID=20 or EventID=24 or EventID=25 or
+              EventID=31 or EventID=34 or EventID=35
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/forwarding:
+    # WEC : WEC-01 q4
+    channel: Microsoft-Windows-Forwarding/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/smartcard:
+    # WEC : WEC-01 q7
+    channel: Microsoft-Windows-SmartCard-Audit/Authentication
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/program_inventory:
+    # WEC : WEC-01 q14
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Application-Experience/Program-Inventory">
+          <Select Path="Microsoft-Windows-Application-Experience/Program-Inventory">
+            *[System[Provider[@Name='Microsoft-Windows-Application-Experience'] and (
+              EventID=800 or
+              (EventID &gt;= 903 and EventID &lt;= 908)
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/auth_policy_dc:
+    # WEC : WEC-01 q15
+    # contrôleurs de domaine uniquement
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController">
+          <Select Path="Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController">
+            *[System[Provider[@Name='Microsoft-Windows-NTLM']]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/protected_user_dc:
+    # WEC : WEC-01 q15
+    # contrôleurs de domaine uniquement
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Authentication/ProtectedUserFailures-DomainController">
+          <Select Path="Microsoft-Windows-Authentication/ProtectedUserFailures-DomainController">
+            *[System[Provider[@Name='Microsoft-Windows-NTLM']]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/ntlm:
+    # WEC : WEC-01 q15
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-NTLM/Operational">
+          <Select Path="Microsoft-Windows-NTLM/Operational">
+            *[System[Provider[@Name='Microsoft-Windows-NTLM']]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/driverframework:
+    # WEC : WEC-02 q1
+    # journal désactivé par défaut : l'activer par GPO
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-DriverFrameworks-UserMode/Operational">
+          <Select Path="Microsoft-Windows-DriverFrameworks-UserMode/Operational">
+            *[System[(
+              EventID=2004
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/firewall:
+    # WEC : WEC-02 q2
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Windows Firewall With Advanced Security/Firewall">
+          <Select Path="Microsoft-Windows-Windows Firewall With Advanced Security/Firewall">
+            *[System[Provider[@Name='Microsoft-Windows-Windows Firewall With Advanced Security'] and (Level=0 or Level=2 or Level=4) and (
+              EventID=2004 or EventID=2005 or EventID=2006 or EventID=2009 or
+              EventID=2033
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/bits:
+    # WEC : WEC-02 q16
+    channel: Microsoft-Windows-Bits-Client/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/codeintegrity:
+    # WEC : WEC-02 q19
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-CodeIntegrity/Operational">
+          <Select Path="Microsoft-Windows-CodeIntegrity/Operational">
+            *[System[Provider[@Name='Microsoft-Windows-CodeIntegrity'] and (Level=2 or Level=3) and (
+              (EventID &gt;= 3001 and EventID &lt;= 3004) or
+              EventID=3010 or EventID=3023
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/dhcp:
+    # WEC : WEC-02 q22
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Dhcp-Client/Operational">
+          <Select Path="Microsoft-Windows-Dhcp-Client/Operational">
+            *[System[(
+              EventID=50013
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/kernel_pnp:
+    # WEC : WEC-02 q31
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Kernel-PnP/Configuration">
+          <Select Path="Microsoft-Windows-Kernel-PnP/Configuration">
+            *[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and Level=4 and (
+              EventID=400 or EventID=410
+            )]]
+            and *[EventData[Data[@Name='DriverName']='usbstor.inf']]
+          </Select>
+        </Query>
+      </QueryList>
+
+processors:
+  # 2026-12-13 : ressource des métriques de flux (connecteur count/flow) : dataset otelflow (dashboard Grafana
+  #   « Chaîne Windows : agent → Splunk »), envoyées à la gateway par l'exportateur des logs
+  transform/flow:
+    error_mode: ignore
+    metric_statements:
+      - context: resource
+        statements:
+          - set(attributes["data_stream.dataset"], "otelflow")
+          - delete_key(attributes, "tags")
+  # 2026-12-04 : processeur « attributes » supprimé. Ses valeurs sont fixes pour le poste : elles décrivent
+  #   l'émetteur, pas l'événement. tags et environment sont passés dans resource/agent (une fois
+  #   par lot au lieu d'une fois par événement) ; host.name et agent.type y étaient déjà (doublons retirés).
+  #   Dans Elasticsearch (relais) : resource.attributes.tags… au lieu de attributes.tags…
+
+
+  # 2026-12-18 : processeur attributes/elasticsearch RETIRÉ (data_stream.*, event.dataset) : la destination
+  #   Elasticsearch est décidée par Logstash (pool1-gw_kafka_in), plus par l'agent ni par la gateway.
+
+  # Émetteur (attributs de RESSOURCE, communs à tous les événements du poste) : identité du poste et de l'agent,
+  #   classification. La gateway lit host.name et agent.* ici.
+  resource/agent:
+    attributes:
+      - { key: host.name,       value: "${env:COMPUTERNAME}",               action: upsert }
+      - { key: agent.type,      value: otelcol-contrib,                      action: upsert }
+      - { key: agent.name,      value: "${env:COMPUTERNAME}",               action: upsert }
+      # 2026-12-18 : agent.id propre au poste = host.id (MachineGuid, posé par resource_detection) ; avant : valeur fixe
+      - { key: agent.id,        from_attribute: host.id,                     action: upsert }
+      - { key: agent.version,   value: 0.167.0,                              action: upsert }
+      - { key: tags,            value: "GDPR,GDPR_DP0",                      action: insert }   # ⚠ « DP0 » (zéro) ou « DPO » (lettre) ?
+      - { key: environment,     value: "DEV",                                action: insert }
+      # 2026-12-18 : localisation (collecte multi-régions). Valeurs par variables d'environnement du poste (GPO / MSI) :
+      #   OTEL_REGION (code région, ex. eu-west), OTEL_COUNTRY (code pays ISO, ex. FR) ; lab par défaut : lab / FR.
+      - { key: host.region,     value: "${env:OTEL_REGION:-lab}",            action: upsert }
+      - { key: host.country,    value: "${env:OTEL_COUNTRY:-FR}",            action: upsert }
+      - { key: agent.region,    value: "${env:OTEL_REGION:-lab}",            action: upsert }
+
+  # 2026-12-18 : processeur batch RETIRÉ : il confirmait la réception avant l'envoi (bookmark avancé, lot perdu au
+  #   plantage). Les lots sont faits dans la file de l'exportateur otlp_http/gw_a (sending_queue.batch).
+
+  # 2026-12-18 (captures) : limite mémoire stricte pour ne jamais impacter le poste
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 384                # plafond dur pour tout le processus otelcol
+    spike_limit_mib: 64           # rejet temporaire (backpressure) dès 320 Mio (384 - 64)
+
+  # 2026-12-18 (captures) : détection de l'OS et du nom DNS/NetBIOS du poste. Placé AVANT resource/agent, qui
+  #   impose ensuite host.name = COMPUTERNAME (même nom qu'avant : event_uid et host Splunk inchangés).
+  resource_detection:            # nom actuel (« resourcedetection » : ancien nom, déprécié en 0.166)
+    detectors: [system, env]
+    # 2026-12-18 : host.id = identifiant unique de la machine (MachineGuid sous Windows) : distingue deux postes de
+    #   même nom (plusieurs régions) ; repris dans agent.id par resource/agent
+    system:
+      resource_attributes:
+        host.id: { enabled: true }
+
+  filter/security:
+    error_mode: ignore
+
+    logs:
+      log_record:
+
+        # 2026-12-11 : règles réécrites sur le body (champs décodés par le récepteur) au lieu du XML
+        #   (attributes["log.record.original"]). Test windows/agent-test/filter-compare : les règles XML
+        #   - 4 et 5 ne supprimaient JAMAIS rien : Windows écrit <Data Name='TargetUserName'> (guillemets simples) ;
+        #   - 2 supprimait aussi un 4688 dont seule la LIGNE DE COMMANDE cite brkrprcs64.exe, et laissait passer
+        #     le chemin en majuscules ; un <EventID Qualifiers='0'> ou l'absence de XML les rendaient inopérantes.
+        #   Sur le body : 10 cas pièges sur 10 corrects, coût CPU négligeable (XML : +5,5 µs par événement).
+        #   « \\z » = fin du texte (« $$ » serait réduit à « $ » par le collecteur).
+
+        # 2 - DROP 4688 + SYMANTEC : nom du NOUVEAU processus, fin du chemin, sans distinction de casse.
+        #   Reste ici : le chemin contient le numéro de version de Symantec, une requête Windows ne compare
+        #   que des valeurs exactes (ni regex, ni « contient »).
+        - body["event_id"]["id"] == 4688 and IsMatch(body["event_data"]["NewProcessName"], "(?i)\\\\brkrprcs64\\.exe$")
+
+        # 3 - DROP 4648 + TASKHOST : déplacée le 2026-12-04 dans la requête du récepteur windows_event_log/security
+        #   (<Suppress> sur ProcessName).
+
+        # 4 - DROP 4624 MACHINE ACCOUNT : TargetUserName finit par $ (impossible dans une requête Windows).
+        - body["event_id"]["id"] == 4624 and IsMatch(body["event_data"]["TargetUserName"], "\\$\\z")
+
+        # 5 - DROP 4799 MACHINE ACCOUNT
+        - body["event_id"]["id"] == 4799 and IsMatch(body["event_data"]["TargetUserName"], "\\$\\z")
+
+        # 6 - EVENT 4657 : déplacée le 2026-12-04 dans la requête du récepteur windows_event_log/security
+        #   (<Suppress> sur OperationType) : l'événement n'est plus lu ni rendu par l'agent.
+
+  # CORRIGÉ : filter/usbhub3 désactivé avec son récepteur. Sa 1re règle supprime tout ce qui n'est pas l'EventID 43 :
+  #   s'il est réactivé, il ne doit être que dans le pipeline du récepteur usbhub3, jamais dans un pipeline commun.
+  # filter/usbhub3:
+  #   error_mode: ignore
+  #   logs:
+  #     log_record:
+  #       - not (
+  #           IsMatch(attributes["log.record.original"], "<EventID>43</EventID>")
+  #         )
+  #       - IsMatch(attributes["log.record.original"], "<EventID>43</EventID>")
+  #         and
+  #         not(
+  #           IsMatch(attributes["log.record.original"], "USB Mass Storage Device")
+  #         )
+
+  # 2026-12-07 : transform/snr de retour sur l'AGENT (la gateway ne fait plus que relayer, otel-gateway/gateway.yaml).
+  #   Ligne au format Snare MSWinEventLog (15 champs séparés par des tabulations) + host.name, log.channel, event.code,
+  #   event.provider, event.record_id, event.keywords. Lit le body décodé par le récepteur (pas le XML brut).
+  #   Seulement pour les événements Windows (conditions). Valeurs de secours en cascade : chaque « set … where X == nil »
+  #   ne s'applique que si les précédents n'ont rien trouvé ; cache = mémoire de travail, non exportée.
+  # 2026-12-18 : transform/snr remplacé par transform/snare (captures d'écran). Ligne Snare (15 champs, tabulation) :
+  #   1 poste, 2 MSWinEventLog, 3 criticité, 4 journal, 5 n° d'enregistrement, 6 date, 7 EventID, 8 source,
+  #   9 DOMAINE\utilisateur (TargetUserName, sinon SubjectUserName), 10 N/A, 11 type d'événement (keywords),
+  #   12 ordinateur, 13 catégorie (tâche), 14 (vide), 15 message. Valeur absente : « - ».
+  transform/snare:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - IsMap(body) and body["channel"] != nil and body["event_id"] != nil
+        statements:
+          # Dates dans cache
+          - set(cache["date2"], FormatTime(time, "%a %b %e %H:%M:%S %Y")) where time_unix_nano > 0
+          - set(cache["date2"], FormatTime(observed_time, "%a %b %e %H:%M:%S %Y")) where cache["date2"] == nil
+          - set(cache["date2"], FormatTime(Time(body["system_time"], "%Y-%m-%dT%H:%M:%S.%fZ"), "%a %b %d %H:%M:%S %Y")) where IsMap(body) and IsString(body["system_time"])
+
+          # message : texte rendu, sinon message brut ; tabulations et retours à la ligne -> une espace
+          - set(cache["message"], body["rendering_info"]["message"]) where IsString(body["rendering_info"]["message"])
+          - set(cache["message"], body["message"]) where cache["message"] == nil and IsString(body["message"])
+          - replace_pattern(cache["message"], "[\\r\\n\\t]+", " ") where cache["message"] != nil
+
+          # Extraction et valeurs par défaut dans cache
+          - set(cache["computer"], body["computer"])
+          - set(cache["computer"], "-") where cache["computer"] == nil
+          - set(cache["channel"], body["channel"]) where body["channel"] != nil
+          - set(cache["channel"], "-") where cache["channel"] == nil
+          - set(cache["recordid"], String(body["record_id"])) where body["record_id"] != nil
+          - set(cache["recordid"], "-") where cache["recordid"] == nil
+          - set(cache["eventid"], String(body["event_id"]["id"])) where body["event_id"]["id"] != nil
+          - set(cache["eventid"], "-") where cache["eventid"] == nil
+          - set(cache["provider"], body["provider"]["name"]) where body["provider"]["name"] != nil
+          - set(cache["provider"], "-") where cache["provider"] == nil
+
+          # 1. Priorité à rendering_info.keywords (premier élément si liste, sinon valeur directe), puis keywords
+          - set(cache["keywords"], body["rendering_info"]["keywords"][0]) where IsList(body["rendering_info"]["keywords"]) and Len(body["rendering_info"]["keywords"]) > 0
+          - set(cache["keywords"], body["rendering_info"]["keywords"]) where IsString(body["rendering_info"]["keywords"])
+          - set(cache["keywords"], body["keywords"][0]) where cache["keywords"] == nil and IsList(body["keywords"]) and Len(body["keywords"]) > 0
+          - set(cache["keywords"], body["keywords"]) where cache["keywords"] == nil and IsString(body["keywords"])
+          - set(cache["keywords"], "-") where cache["keywords"] == nil
+
+          # 1. Priorité au texte rendu de la tâche (ex : « Logon ») ; nom de tâche du récepteur parfois faux : 9.23
+          - set(cache["task"], body["rendering_info"]["task"]) where IsMap(body["rendering_info"]) and IsString(body["rendering_info"]["task"]) and body["rendering_info"]["task"] != ""
+          - set(cache["task"], String(body["task"])) where cache["task"] == nil and body["task"] != nil and String(body["task"]) != "" and String(body["task"]) != "0"
+          - set(cache["task"], "-") where cache["task"] == nil
+
+          # Utilisateur : 1. couple Target (utilisateur cible)
+          - set(cache["domain"], body["event_data"]["TargetDomainName"]) where IsMap(body) and IsMap(body["event_data"]) and IsString(body["event_data"]["TargetUserName"]) 
+            and body["event_data"]["TargetUserName"] != "-" and body["event_data"]["TargetUserName"] != ""
+          - set(cache["user"], body["event_data"]["TargetUserName"]) where IsMap(body) and IsMap(body["event_data"]) and IsString(body["event_data"]["TargetUserName"]) 
+            and body["event_data"]["TargetUserName"] != "-" and body["event_data"]["TargetUserName"] != ""
+          # 2. Repli sur le couple Subject (utilisateur émetteur) UNIQUEMENT si cache["user"] est encore vide
+          - set(cache["domain"], body["event_data"]["SubjectDomainName"]) where cache["user"] == nil and IsMap(body) and IsMap(body["event_data"]) 
+            and IsString(body["event_data"]["SubjectUserName"]) and body["event_data"]["SubjectUserName"] != "-" and body["event_data"]["SubjectUserName"] != ""
+          - set(cache["user"], body["event_data"]["SubjectUserName"]) where cache["user"] == nil and IsMap(body) and IsMap(body["event_data"]) 
+            and IsString(body["event_data"]["SubjectUserName"]) and body["event_data"]["SubjectUserName"] != "-" and body["event_data"]["SubjectUserName"] != ""
+          # 3. Valeur par défaut « - » si aucun utilisateur valide n'a été trouvé
+          - set(cache["domain"], "-") where cache["domain"] == nil or cache["domain"] == ""
+          - set(cache["user"], "-") where cache["user"] == nil or cache["user"] == ""
+
+          # 4. Écriture finale dans body
+          - set(body["user.domain"], cache["domain"])
+          - set(body["user.name"], cache["user"])
+          - set(attributes["date2"], cache["date2"])
+          - set(body["keywords"], cache["keywords"]) where cache["keywords"] != nil
+          # 2026-12-18 : message complet (texte rendu en priorité), sans retours à la ligne ni tabulations, dans le body
+          #   (fait jusqu'ici par la gateway ; le body.message du récepteur est coupé pour Security)
+          - set(body["message"], cache["message"]) where cache["message"] != nil and cache["message"] != ""
+
+          # Champs de l'événement en attributs (lus par la gateway : event_uid, comptage par journal, Splunk)
+          - set(attributes["host.name"],       cache["computer"])
+          - set(attributes["event.channel"],     cache["channel"])
+          - set(attributes["event.code"],      cache["eventid"])
+          - set(attributes["event.provider"],  cache["provider"])
+          - set(attributes["event.record_id"], cache["recordid"])
+          - set(attributes["event.keywords"],  cache["keywords"])
+
+          # Empreinte de l'événement event.fingerprint (même formule que la gateway, 3.6 ; event_fingerprint avant le 18/12)
+          - set(attributes["event.fingerprint"], SHA256(Concat(["|[attributes][event.record_id]|", String(cache["recordid"]), "|[attributes][log.channel]|", String(cache["channel"]), "|[body][structured][system_time]|", String(body["system_time"]), "|[resource][attributes][host.name]|", String(resource.attributes["host.name"]), "|"], ""))) where cache["recordid"] != "-" and cache["channel"] != "-" and IsMap(body) and body["system_time"] != nil and resource.attributes["host.name"] != nil
+
+          # Écriture unique dans attributes["snr"] pour le transport OTLP vers la gateway
+          - set(attributes["snr"], Concat([String(cache["computer"]), "MSWinEventLog", "1", String(cache["channel"]), String(cache["recordid"]), String(cache["date2"]), String(cache["eventid"]), String(cache["provider"]), Concat([String(cache["domain"]), "\\", String(cache["user"])], ""), "N/A", String(cache["keywords"]), String(cache["computer"]), String(cache["task"]), "", cache["message"]], "\t"))
+
+  # 2026-12-04 : transform/clean_message supprimé (le message est nettoyé dans transform/snr, avant la ligne snr).
+
+
+# ============================================================================================================
+# À PARTIR D'ICI : NON VISIBLE SUR LES CAPTURES. Exporters, extensions et télémétrie de l'agent du lab.
+# 2026-12-07 : une seule gateway (architecture retenue) ; la gateway B (Logstash HTTP) est abandonnée :
+#   otlp_http/gw_a -> otel-gateway:4318 (HTTPS) -> Kafka (windows-eventlog) -> Logstash -> logs-windowseventlogreceiver_gw_kafka.otel-default
+# TLS côté serveur (CA du lab) + jeton bearer (C:\otelcol-contrib\gw.token), aucun certificat client.
+# filter/usbhub3 reste désactivé (sa 1re règle viderait un pipeline commun).
+# ============================================================================================================
+# 2026-12-13 : événements ENVOYÉS à la gateway, par journal (event.channel, posé par transform/snare) ; les événements
+#   LUS par journal viennent de la télémétrie interne (otelcol_receiver_accepted_log_records par récepteur).
+connectors:
+  count/flow:
+    logs:
+      otelflow.agent.sent_log_records:
+        description: Événements transmis à l'exportateur vers la gateway, par journal
+        attributes:
+          - key: event.channel            # 2026-12-18 : log.channel renommé event.channel
+            default_value: inconnu
+
+extensions:
+  # 2026-12-18 (captures) : persistance du curseur de lecture Windows (bookmarks) des 7 journaux critiques, SEULE
+  #   écriture disque de l'agent (la file d'envoi est en mémoire). Remplace file_storage/agent. Captures : D:\otel165\data\queue.
+  file_storage/bookmarks:
+    directory: C:\otelcol-contrib\data\queue
+    create_directory: true
+    compaction:
+      on_start: true
+      on_rebound: true            # indispensable sur les portables qui redémarrent rarement
+      directory: C:\otelcol-contrib\data\queue\compaction
+  bearertokenauth/gw:
+    scheme: Bearer
+    filename: C:\otelcol-contrib\gw.token
+
+exporters:
+  # 2026-12-18 : exportateur debug RETIRÉ (agent-gw.log atteignait 803 Mo). Pour inspecter de nouveau les événements,
+  #   le remettre ici et dans les pipelines logs :
+  #   debug: { verbosity: detailed, sampling_initial: 20, sampling_thereafter: 100 }
+  # 2026-12-11 : OTLP HTTP au lieu de gRPC. En gRPC, la gateway refuse tout message de plus de 4 Mio (ResourceExhausted,
+  #   erreur permanente : le lot entier est abandonné sans nouvel essai) ; un lot de ~60 événements 4104 (ScriptBlockText)
+  #   suffisait à perdre aussi les autres événements du lot. En HTTP, la limite côté gateway est max_request_body_size.
+  otlp_http/gw_a:
+    endpoint: https://192.168.139.138:4318          # le chemin /v1/logs est ajouté par l'exportateur
+    tls: &tls
+      ca_file: C:\otelcol-contrib\ca.crt
+      server_name_override: otel-gateway.orb.local
+    auth: { authenticator: bearertokenauth/gw }
+    compression: zstd
+    # 2026-12-18 : UN SEUL exportateur pour tous les journaux. File en RAM uniquement (aucune écriture disque),
+    #   plafonnée à 100 Mio (données en attente, non compressées), lots de 500 à 1 000 événements faits DANS la file.
+    #   wait_for_result : chaque récepteur attend que SON lot soit confirmé par la gateway (après écriture dans Kafka)
+    #   avant de lire la suite -> le bookmark n'avance qu'une fois l'envoi fait : rien n'est perdu au plantage
+    #   (reprise au bookmark, doublons possibles). Les lectures de plusieurs récepteurs sont regroupées dans un même
+    #   envoi HTTP. File pleine ou gateway en panne : lecture en pause (retry_on_failure des récepteurs), les événements
+    #   restent dans le journal Windows (à agrandir par GPO).
+    sending_queue:
+      enabled: true
+      wait_for_result: true
+      block_on_overflow: true      # file pleine : le récepteur attend une place (reprise immédiate) au lieu d'un refus
+      sizer: bytes
+      queue_size: 104857600        # 100 Mio
+      num_consumers: 4
+      batch:
+        flush_timeout: 1s          # envoi au plus tard 1 s après le premier événement en attente
+        min_size: 500
+        max_size: 1000
+        sizer: items
+    retry_on_failure: { enabled: true, max_elapsed_time: 0 }
+
+service:
+  extensions: [file_storage/bookmarks, bearertokenauth/gw]
+  pipelines:
+    logs/security:
+      receivers: [windows_event_log/security]
+      processors: [memory_limiter, resource_detection, filter/security, resource/agent, transform/snare]   # lots : file de l'exportateur
+      exporters: [otlp_http/gw_a, count/flow]
+    # logs/usbhub3 : désactivé (voir windows_event_log/usbhub3)
+    logs/autres:
+      receivers:
+        - windows_event_log/system   # critique (bookmark)
+        - windows_event_log/windows_powershell   # critique (bookmark)
+        - windows_event_log/powershell_operational   # critique (bookmark)
+        - windows_event_log/taskscheduler   # critique (bookmark)
+        - windows_event_log/application
+        - windows_event_log/setup
+        - windows_event_log/dsc
+        - windows_event_log/ts_lsm
+        - windows_event_log/rdpclient
+        - windows_event_log/wmi
+        - windows_event_log/windowsupdate
+        - windows_event_log/forwarding
+        - windows_event_log/smartcard
+        - windows_event_log/program_inventory
+        - windows_event_log/auth_policy_dc
+        - windows_event_log/protected_user_dc
+        - windows_event_log/ntlm
+        - windows_event_log/driverframework
+        - windows_event_log/firewall
+        - windows_event_log/bits
+        - windows_event_log/codeintegrity
+        - windows_event_log/dhcp
+        - windows_event_log/kernel_pnp
+      processors: [memory_limiter, resource_detection, resource/agent, transform/snare]   # lots : file de l'exportateur
+      exporters: [otlp_http/gw_a, count/flow]
+    # 2026-12-13 : comptage du flux (connecteur count/flow) -> gateway (/v1/metrics) -> Elasticsearch (otelflow)
+    metrics/flow:
+      receivers: [count/flow]
+      processors: [transform/flow]
+      exporters: [otlp_http/gw_a]
+    # 2026-12-18 (captures) : télémétrie interne de l'agent (récepteur local 4319) -> gateway -> Elasticsearch
+    metrics/internal:
+      receivers: [otlp/internal]
+      processors: [memory_limiter]
+      exporters: [otlp_http/gw_a]
+  telemetry:
+    # 2026-12-13 : télémétrie interne envoyée à Elasticsearch par les gateways (intégration Kibana « OpenTelemetry
+    #   Collector Internal Telemetry », dataset collectortelemetry) : événements lus, envoyés, en échec, file, mémoire.
+    resource:
+      attributes:
+        - { name: data_stream.dataset, value: collectortelemetry }
+        - { name: host.name, value: "${env:COMPUTERNAME}" }
+        - { name: service.instance.id, value: "${env:COMPUTERNAME}" }
+    logs:
+      level: info
+    metrics:
+      level: normal          # 2026-12-13 : basic -> normal (taille de la file d'envoi, détail par composant)
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8899
+        # 2026-12-18 (captures) : vers le récepteur local otlp/internal (127.0.0.1:4319) ; la gateway la reçoit par
+        #   l'exportateur des logs (TLS + jeton), pipeline metrics/internal
+        - periodic:
+            interval: 60000
+            exporter:
+              otlp:
+                protocol: http/protobuf
+                endpoint: http://127.0.0.1:4319
+```
+
+**Variante 3 : fusion** (`configotel-agent-fusion.yml`, 35 récepteurs), **installée sur win11-elk depuis le 24/12** :
 
 ```yaml
 # VARIANTE 3 : FUSION (union Winlogbeat + WEC ; 12/13 retirés de Security, 4621 déplacé dans Security) — généré le 2026-12-24 par windows/wec/build_agent_variants.py à partir de windows/configotel-win-modif.yml.
