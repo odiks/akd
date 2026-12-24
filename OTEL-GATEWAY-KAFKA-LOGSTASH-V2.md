@@ -1,22 +1,26 @@
 # Journaux Windows avec OpenTelemetry Collector Contrib : agent → gateway → Kafka ← Logstash → Elasticsearch
 
-*Lab elk-lab. Test des architectures le 2026-12-01 ; architecture retenue le 2026-12-07 ; test des récepteurs, HAProxy, tests de pannes, Splunk et format Snare le 2026-12-11 ; format du message, empreinte et routage revus le 2026-12-18 ; doc à jour au 2026-12-18.*
+*Lab elk-lab. Test des architectures le 2026-12-01 ; architecture retenue le 2026-12-07 ; test des récepteurs, HAProxy, tests de pannes, Splunk et format Snare le 2026-12-11 ; format du message, empreinte et routage revus le 2026-12-18 ; fiabilité de l'agent et des gateways, passage en 0.167.0 et HAProxy en passthrough TLS le 2026-12-18 (soir) ; abonnements WEC analysés et transposés, 3 variantes de config de l'agent, fusion testée le 2026-12-24 ; doc à jour au 2026-12-24.*
 
 **Architecture retenue :** agent OTel Contrib (Windows) → **HAProxy** → N gateways OTel Contrib → **Kafka** ← Logstash → **Splunk** (destination finale réelle, format **Snare** attendu par le SOC) et Elasticsearch.
 Destinations : Splunk index `windows_snare` (sourcetype `snare`) ; Elasticsearch **`logs-windowseventlogreceiver_gw_kafka-default`** depuis le 16/12 (champs à plat, destination choisie par Logstash depuis le 18/12, vue Kibana « Windows – agent OTel via Kafka (champs à plat, depuis le 16/12) ») ; avant : `logs-windowseventlogreceiver_gw_kafka.otel-default` (vue « Windows – agent OTel via gateway A (Kafka) »).
 Messages Kafka consultables dans **Redpanda Console** : http://localhost:8080. Splunk Web : http://localhost:8000.
 
-**Objectif de fiabilité : ni perte ni doublon.** État atteint : **au moins une fois** de la gateway à Splunk (aucune perte mesurée lors des pannes de gateway, HAProxy, Kafka, Logstash ; des doublons possibles, repérables par `event.fingerprint`). Agent : curseur de lecture persistant (bookmark) sur les journaux critiques depuis le 18/12, mais file d'envoi en mémoire (fenêtre de perte au plantage, à trancher : 13). Reste ouvert : dédoublonnage avant Splunk (13).
+**Objectif de fiabilité : ni perte ni doublon.** État au 18/12 (0.167.0) :
+- **gateways → Kafka → Logstash → Elasticsearch / Splunk** : aucune perte et **aucun doublon** mesurés, gateway tuée en pleine charge ou Kafka arrêté 90 s (file persistante sur disque des gateways, 8.13) ; doublons encore possibles à la relance de Logstash (relecture Kafka) ;
+- **agent** : bookmark sur les 7 journaux critiques, file d'envoi en mémoire avec `wait_for_result` ; pas de perte sur une panne de la gateway seule ; **perte d'au plus une lecture (`max_reads` = 100 événements) par journal critique si l'agent s'arrête pendant une panne de la gateway** (défaut du récepteur, 9.27 ; choix en attente, 13) ;
+- reste ouvert : dédoublonnage avant Splunk, accusé HEC (13).
 
 **État au 2026-12-18 :**
-- **agent** (win11-elk) : un fichier, [windows/configotel-win-modif.yml](../windows/configotel-win-modif.yml), repris le 18/12 d'après la config de référence (captures d'écran) — 33 récepteurs filtrés par XPath (Security : 136 EventID), `resolve_sids`, **bookmark** (`file_storage/bookmarks`) sur Security, System, Windows PowerShell, PowerShell/Operational ; `memory_limiter`, `resource_detection`, `filter/security` sur le body, `resource/agent`, **`transform/snare`** (ligne Snare 15 champs, utilisateur `TargetUserName` sinon `SubjectUserName`, champs `event.*`, `user.*`, `date2`, message nettoyé, **empreinte `event.fingerprint`**), `batch` ; envoi en **OTLP HTTP** à HAProxy, file d'envoi en mémoire ; télémétrie interne par le récepteur local 127.0.0.1:4319 ;
-- **HAProxy** (machine `otel-gateway`, :4318) : TLS terminé puis rechiffré vers les gateways, répartition par requête (round robin), contrôle de santé, nouvel essai et redistribution si une gateway tombe ; [otel-gateway/haproxy.cfg](../otel-gateway/haproxy.cfg) ;
-- **gateways** : **3** processus `otelcol-gateway-1..3` (127.0.0.1:1431<i>), un seul fichier [otel-gateway/gateway.yaml](../otel-gateway/gateway.yaml) — réception OTLP HTTP seule, jeton, requête jusqu'à 64 Mio ; `resource/collector` (`collector.*`) puis **`transform/raw`** : tout l'événement à plat, **`keep_keys`** (liste des champs envoyés, 3.7) ; Kafka en encodage `raw` ; **réponse à l'agent seulement après l'écriture dans Kafka** (pas de `batch`, pas de file) ; plus de calcul de destination ni d'empreinte ;
+- **agent** (win11-elk), **Contrib 0.167.0** depuis le 18/12 : un fichier, [windows/configotel-win-modif.yml](../windows/configotel-win-modif.yml), repris le 18/12 d'après la config de référence (captures d'écran) — 33 récepteurs filtrés par XPath (Security : 136 EventID), `resolve_sids`, `retry_on_failure` sur tous les récepteurs, **bookmark** (`file_storage/bookmarks`, seule écriture disque de l'agent) sur 7 journaux critiques (Security, System, Windows PowerShell, PowerShell/Operational, TaskScheduler, RDP, Defender) ; `memory_limiter`, `resource_detection`, `filter/security` sur le body, `resource/agent`, **`transform/snare`** (ligne Snare 15 champs, utilisateur `TargetUserName` sinon `SubjectUserName`, champs `event.*`, `user.*`, `date2`, message nettoyé, **empreinte `event.fingerprint`**) ; **plus de processeur `batch`** ; **un seul exportateur** OTLP HTTP vers HAProxy, file d'envoi **en mémoire** (100 Mio) avec lots dans la file (500–1 000 événements, 1 s), `wait_for_result`, `block_on_overflow` ; exportateur `debug` retiré ; télémétrie interne par le récepteur local 127.0.0.1:4319 ;
+- **HAProxy** (machine `otel-gateway`, :4318) : **passthrough TLS** (mode tcp) depuis le 18/12 : ne déchiffre rien, le TLS est terminé par les gateways ; répartition par connexion (`leastconn`), contrôle de santé, redistribution si une gateway refuse la connexion ; [otel-gateway/haproxy.cfg](../otel-gateway/haproxy.cfg) ;
+- **gateways** : **3** processus `otelcol-gateway-1..3` (127.0.0.1:1431<i>), **Contrib 0.167.0** depuis le 18/12, un seul fichier [otel-gateway/gateway.yaml](../otel-gateway/gateway.yaml) — réception OTLP HTTP seule (TLS, jeton), requête jusqu'à 64 Mio ; `resource/collector` (`collector.*`) puis **`transform/raw`** : tout l'événement à plat, **`keep_keys`** (liste des champs envoyés, 3.7) ; Kafka en encodage `raw` ; **file persistante sur disque** devant Kafka (`file_storage/kafka`, 2 Gio par gateway) : réponse à l'agent dès l'écriture sur disque, envoi à Kafka ensuite, nouveaux essais sans limite ; plus de calcul de destination ni d'empreinte ;
 - **Kafka** : conteneur `kafka-lab`, topic `windows-eventlog` ; **Redpanda Console** : conteneur `redpanda-console` ;
 - **Logstash** : pipeline `pool1-gw_kafka_in` (logstash-1), lecture en `codec => json`, **choix de la destination** (`data_stream`, 18/12), envoi à `pool1-elasticsearch_out` **et** `pool1-splunk_out` (HEC, ligne Snare, `event.fingerprint`) ;
 - **Splunk** : conteneur `splunk-lab` (Splunk Enterprise 9.4.4), index `windows_snare`, HEC avec le jeton `logstash` ;
 - **Elasticsearch** : cluster recréé le 07/12, licence d'essai jusqu'au 06/01/2027.
-- **Tests** : récepteurs 413/413 (8.9) ; pannes sans perte (8.10) ; chaîne complète jusqu'à Splunk (8.12) ; le 18/12, après chaque changement, vrais événements de l'agent retrouvés dans Splunk par `event.fingerprint`, 0 doublon (190/190, 200/200…). Exportateurs `debug` encore actifs sur l'agent (journal de 650 Mo le 18/12) et les gateways : à retirer.
+- **Tests** : récepteurs 413/413 (8.9) ; pannes sans perte (8.10) ; chaîne complète jusqu'à Splunk (8.12) ; le 18/12, après chaque changement, vrais événements de l'agent retrouvés dans Splunk par `event.fingerprint`, 0 doublon (190/190, 200/200…) ; **18/12 (soir), 8.13** : gateway tuée et Kafka arrêté 90 s : 45 768/45 768, 0 doublon ; agent tué pendant une panne de la gateway : une lecture perdue par journal critique (61 événements en 0.167) ; **test de charge et dimensionnement pour 65 000 postes (8.14)** : 10 000 agents connectés en même temps, 0 erreur. Exportateurs `debug` retirés de l'agent et des gateways (18/12).
+- **24/12 : migration des abonnements WEC.** Les 3 abonnements WEC du SOC (WEC-01, WEC-02 et WEC-03) ont été transcrits, nettoyés et traduits en récepteurs OTel ([windows/wec/](../windows/wec/), 7.19). Trois variantes de config de l'agent existent : Winlogbeat (la config actuelle), WEC et fusion des deux ([windows/agent-variantes/](../windows/agent-variantes/), 7.20). **La variante fusion, avec 35 récepteurs, est installée sur win11-elk depuis le 24/12 à 11 h 09.** Ses 35 filtres sont acceptés par Windows, et les 725 événements produits ont tous été retrouvés dans Elasticsearch et dans Splunk (8.15).
 - **Supervision** : télémétrie interne des gateways et de l'agent dans `metrics-collectortelemetry.otel-default` (intégration Kibana « OpenTelemetry Collector Internal Telemetry », 10.1) ; comptage du flux (`otelflow`) et dashboard Grafana « Chaîne Windows : agent → Splunk » (10.2).
 - **Point ouvert sur le format Snare :** catégorie (champ 13) fausse pour une partie des événements (« Process Creation » pour 4624, 4634, 4672…), défaut du récepteur (9.23) ; option 1 en attente.
 
@@ -53,8 +57,8 @@ Cette doc est générée : modifier `docs/OTEL-GATEWAY-KAFKA-LOGSTASH.src.md`, p
 | Niveau | Rôle | Pourquoi |
 |---|---|---|
 | **Agent** (chaque host) | lire et filtrer les journaux (requêtes XPath, `filter/security`), garder sa position de lecture (bookmark, journaux critiques), poser l'identité et la classification du poste (ressource), calculer la ligne `snr`, les champs `event.*` / `user.*`, le message nettoyé et l'empreinte `event.fingerprint`, envoyer | accès local nécessaire ; données métier produites à la source |
-| **HAProxy** | adresse unique des agents, répartition par requête entre les gateways, retrait d'une gateway en panne, nouvel essai | une gateway peut tomber ou être relancée sans que les agents le voient |
-| **Gateway** | authentifier les agents, signer le passage (`collector.*`), **adapter au transport** : mettre tout l'événement à plat dans le body (Kafka `raw` n'envoie que le body) et **ne garder que les champs voulus** (`keep_keys`), envoyer à Kafka, **ne répondre qu'une fois l'écriture faite** | le format de transport est une contrainte de la sortie : il se change sur N gateways, pas sur tout le parc |
+| **HAProxy** | adresse unique des agents, répartition **par connexion** entre les gateways (passthrough TLS : rien n'est déchiffré), retrait d'une gateway en panne | une gateway peut tomber ou être relancée sans que les agents changent d'adresse |
+| **Gateway** | authentifier les agents, signer le passage (`collector.*`), **adapter au transport** : mettre tout l'événement à plat dans le body (Kafka `raw` n'envoie que le body) et **ne garder que les champs voulus** (`keep_keys`), écrire dans sa **file persistante sur disque**, répondre, puis envoyer à Kafka | le format de transport est une contrainte de la sortie : il se change sur N gateways, pas sur tout le parc |
 | **Kafka** | tampon, rejeu, répartition entre Logstash | Logstash reçoit un document par événement, sans découpage |
 | **Logstash** | lire Kafka en `codec => json`, **choisir la destination Elasticsearch** (`data_stream`), transmettre à Elasticsearch ; pour Splunk : envoyer la ligne Snare et l'empreinte à HEC | le document arrive prêt ; la ligne Snare et l'empreinte sont calculées sur l'agent |
 | **Splunk** | destination finale (SOC), index `windows_snare` | format Snare attendu par le SOC |
@@ -68,26 +72,28 @@ Cette doc est générée : modifier `docs/OTEL-GATEWAY-KAFKA-LOGSTASH.src.md`, p
 ```
             win11-elk (Windows 11 ARM64)
  ┌───────────────────────────────────────────────────────────────┐
- │ otelcol-contrib 0.166.0 — tâche planifiée SYSTEM               │
+ │ otelcol-contrib 0.167.0 — tâche planifiée SYSTEM               │
  │ config windows/configotel-win-modif.yml                        │
  │   33 récepteurs windows_event_log (XPath, Suppress, resolve_sids;│
- │   bookmark sur les 4 journaux critiques)                       │
+ │   bookmark sur les 7 journaux critiques)                       │
  │   memory_limiter → resource_detection → filter/security        │
  │   → resource/agent → transform/snare (Snare, event.fingerprint)│
- │   → batch                                                      │
+ │   → otlp_http : file en mémoire 100 Mio, lots dans la file,    │
+ │     wait_for_result (pas de processeur batch)                  │
  └──────────────────────────────┬────────────────────────────────┘
                                 │ OTLP HTTP 4318 (HTTPS) — TLS serveur + jeton bearer
                                 ▼
  ┌──────────── machine OrbStack otel-gateway (192.168.139.138) ─────────────────┐
- │ HAProxy :4318 — TLS terminé puis rechiffré, round robin par requête,          │
- │   santé (health_check), nouvel essai / redistribution ; stats 127.0.0.1:8404  │
+ │ HAProxy :4318 — passthrough TLS (mode tcp, rien n'est déchiffré),             │
+ │   leastconn par connexion, santé (health_check) ; stats 127.0.0.1:8404        │
  │        │                     │                     │                          │
  │        ▼                     ▼                     ▼                          │
  │ otelcol-gateway-1     otelcol-gateway-2     otelcol-gateway-3                 │
  │ 127.0.0.1:14311       127.0.0.1:14312       127.0.0.1:14313                   │
  │ memory_limiter → resource/collector → transform/raw (à plat, keep_keys)       │
- │ → kafka (raw, sans batch ni file :                                            │
- │ réponse à HAProxy / à l'agent seulement après l'écriture dans Kafka)          │
+ │ TLS terminé ici (certificat otel-gateway.orb.local), jeton vérifié            │
+ │ → kafka (raw) via file persistante sur disque (2 Gio par gateway) :           │
+ │ réponse à l'agent après l'écriture sur disque, puis envoi à Kafka             │
  └──────────────────────────────┬───────────────────────────────────────────────┘
                                 │ 1 message JSON = 1 événement
                                 ▼
@@ -1384,10 +1390,10 @@ Vérifié le 18/12 sur de vrais événements : tous les champs ci-dessus présen
 
 | Composant | Emplacement | Détail |
 |---|---|---|
-| Agent | VM `win11-elk`, `C:\otelcol-contrib\` (`otelcol-contrib.exe`, `agent-gw.yaml` = copie de `windows/configotel-win-modif.yml`, `gw.token`, `ca.crt`, `storage-gw\`, `agent-gw.log`) | Contrib 0.166.0, tâche `otelcol-contrib-gw` (SYSTEM, au démarrage) |
-| HAProxy | machine OrbStack `otel-gateway` : `/etc/haproxy/haproxy.cfg` (généré depuis `otel-gateway/haproxy.cfg`), `/etc/haproxy/certs/otel-gateway.pem` (certificat + clé) | paquet `haproxy`, service non activé (lancé par `run-gateway.sh`) |
-| Gateways | machine OrbStack `otel-gateway` : binaire `/opt/otelcol-gw/bin/otelcol-contrib`, `/etc/otelcol-gw/gateway.yaml` (commun) et `gateway-<i>.env` (mode 600) | Contrib 0.166.0 linux arm64, unités systemd **transitoires** `otelcol-gateway-<i>` (`MemoryMax=1G`), 3 en place |
-| Certificat des gateways | `/etc/otelcol-gw/certs/otel-gateway.{crt,key}` (servi par HAProxy et par chaque gateway) | CA du lab, DNS `otel-gateway.orb.local`, IP 192.168.139.138 |
+| Agent | VM `win11-elk`, `C:\otelcol-contrib\` (`otelcol-contrib.exe`, `agent-gw.yaml` = copie de `windows/configotel-win-modif.yml`, `gw.token`, `ca.crt`, `data\queue\` (bookmarks), `agent-gw.log`, `otelcol-contrib-0.166.0.exe` (ancien binaire)) | Contrib **0.167.0** depuis le 18/12, tâche `otelcol-contrib-gw` (SYSTEM, au démarrage) |
+| HAProxy | machine OrbStack `otel-gateway` : `/etc/haproxy/haproxy.cfg` (généré depuis `otel-gateway/haproxy.cfg`) ; passthrough TLS depuis le 18/12 : plus de certificat (`/etc/haproxy/certs/otel-gateway.pem`, inutile, à supprimer) | paquet `haproxy`, service non activé (lancé par `run-gateway.sh`) |
+| Gateways | machine OrbStack `otel-gateway` : binaire `/opt/otelcol-gw/bin/otelcol-contrib`, `/etc/otelcol-gw/gateway.yaml` (commun) et `gateway-<i>.env` (mode 600) ; file persistante `/var/lib/otelcol-gw/queue/otel-gateway-<i>/` ; ancien binaire `bin/otelcol-contrib-0.166.0` | Contrib **0.167.0** linux arm64 depuis le 18/12, unités systemd **transitoires** `otelcol-gateway-<i>` (`MemoryMax=1G`), 3 en place |
+| Certificat des gateways | `/etc/otelcol-gw/certs/otel-gateway.{crt,key}` (servi par chaque gateway ; HAProxy le transmet sans le déchiffrer) | CA du lab, DNS `otel-gateway.orb.local`, IP 192.168.139.138 |
 | Kafka | conteneur Docker `kafka-lab` (`kafka-lab.orb.local:9092`) | apache/kafka:3.9.1, un nœud KRaft, PLAINTEXT, topic `windows-eventlog` (6 partitions, 24 h) |
 | Redpanda Console | conteneur Docker `redpanda-console`, http://localhost:8080 | redpandadata/console:v2.8.5 |
 | Logstash | `logstash-1`, `logstash-2` (pool1, gestion centralisée ; Logstash arrêté sur logstash-2 depuis le 11/12) | pipelines `pool1-gw_kafka_in`, `pool1-elasticsearch_out`, `pool1-splunk_out` |
@@ -1397,7 +1403,7 @@ Vérifié le 18/12 sur de vrais événements : tous les champs ci-dessus présen
 
 | Port | Où | Usage |
 |---|---|---|
-| 4318 | otel-gateway (HAProxy) | OTLP HTTP des agents (TLS + jeton) ; gRPC 4317 désactivé le 11/12 (limite de 4 Mio, voir 9.16) |
+| 4318 | otel-gateway (HAProxy) | OTLP HTTP des agents (TLS + jeton, transmis tel quel aux gateways) ; gRPC 4317 désactivé le 11/12 (limite de 4 Mio, voir 9.16) |
 | 1431<i> | otel-gateway (127.0.0.1) | OTLP HTTP de la gateway <i> (TLS), derrière HAProxy |
 | 1313<i> | otel-gateway (127.0.0.1) | `health_check` de la gateway <i> (contrôle de santé HAProxy) |
 | 888<i> | otel-gateway | métriques Prometheus de la gateway <i> |
@@ -1422,6 +1428,8 @@ Vérifié le 18/12 sur de vrais événements : tous les champs ci-dessus présen
 | `logstash/pipelines/per-pool/splunk_out.conf` (+ `.settings.json`) | Logstash : sortie Splunk HEC (ligne Snare, `event_uid`) |
 | `splunk/run-splunk.sh` | crée ou démarre Splunk, pose l'index et le jeton HEC |
 | `windows/agent-test/agent-crash-admin.ps1` | test du plantage de l'agent pendant une rafale (administrateur) |
+| `windows/agent-test/agent-outage-crash-admin.ps1` | test : gateway injoignable, événements écrits, agent tué puis relancé (administrateur, 8.13) |
+| `windows/contrib-gw-upgrade-admin.ps1` | mise à jour du binaire de l'agent avec sa config (administrateur) |
 | `otel-gateway/compare-fields.py` | comparaison de champs entre data streams (format Winlogbeat `winlog.*`, test A/B) |
 | `logstash/pipelines/pool1-gw_kafka_in.conf` | Logstash : lecture de Kafka |
 | `windows/contrib-gw-setup-admin.ps1` | première installation de l'agent sous SYSTEM (administrateur) |
@@ -1450,7 +1458,8 @@ Pour un parc de plus de 10 000 hosts, un certificat par host n'est pas gérable.
   - sur le Mac, il est dans `.env` (`OTEL_GW_TOKEN`) ;
   - sur la gateway, il est dans `/etc/otelcol-gw/gateway.env` (mode 600), écrit par l'entrée standard ;
   - sur la VM, il est dans `C:\otelcol-contrib\gw.token`, avec une ACL qui ne laisse que SYSTEM en lecture et les administrateurs ; la copie de dépôt `C:\elk\gw.token` est supprimée.
-- **HAProxy :** termine le TLS des agents (même certificat `otel-gateway.orb.local`), puis **rechiffre** vers chaque gateway en vérifiant son certificat avec la CA du lab (`verify required`, `verifyhost`). Le jeton bearer est transmis tel quel : c'est la gateway qui l'authentifie.
+- **HAProxy :** depuis le 18/12, **passthrough TLS** (mode tcp) : il ne déchiffre rien et ne détient plus ni certificat ni clé ; la connexion TLS de l'agent est terminée par la gateway (certificat `otel-gateway.orb.local`), qui vérifie aussi le jeton. Vérifié : certificat `CN=otel-gateway` présenté sur :4318, HTTP 401 sans jeton. Avant le 18/12 : TLS terminé par HAProxy puis rechiffré vers les gateways.
+- **Chiffrement, état au 18/12 :** agent → HAProxy → gateway : TLS de bout en bout ; Logstash → Elasticsearch et gateways → Elasticsearch (télémétrie) : HTTPS vérifié ; **gateways → Kafka → Logstash : en clair** (PLAINTEXT) ; Logstash → Splunk HEC : HTTPS **sans vérification du certificat** ; au repos : rien n'est chiffré (file des gateways, segments Kafka, files Logstash, index). Production : point 18 de 13 (Kafka SASL_SSL) et chiffrement des disques.
 - **Splunk HEC :** jeton `SPLUNK_HEC_TOKEN` dans `.env`, copié dans le **keystore** Logstash par `logstash/deploy.sh install` (référencé `${SPLUNK_HEC_TOKEN}`, jamais en clair dans le pipeline). Mot de passe admin `SPLUNK_PASSWORD` dans `.env`, passé au conteneur par l'environnement et à `curl` par un fichier (`-K`). Lab : certificat auto-signé de Splunk, vérification désactivée (`ssl_verification_mode => "none"`) ; production : certificat de la PKI et `full`.
 - **Télémétrie vers Elasticsearch :** clé API `otel-gateway-telemetry` (`OTEL_GW_ES_APIKEY` de `.env`, copiée dans `gateway-<i>.env`), limitée à `auto_configure` + `create_doc` sur `metrics-collectortelemetry.otel-*` (et `monitor` sur le cluster). Les agents n'ont aucun accès à Elasticsearch : leur télémétrie passe par HAProxy et les gateways, avec le jeton bearer.
 - **Kafka (lab) :** PLAINTEXT. En production : SASL_SSL (SCRAM-SHA-512), avec **2 comptes** seulement (producteur des gateways, consommateur Logstash). Les hosts ne parlent jamais à Kafka.
@@ -1496,7 +1505,7 @@ http://localhost:8080 → *Topics* → `windows-eventlog` → *Messages* : un me
 
 ```bash
 orb -m otel-gateway -u root sh -c 'mkdir -p /opt/otelcol-gw/bin && cd /opt/otelcol-gw &&
-  curl -sSfL -o contrib.tgz https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.166.0/otelcol-contrib_0.166.0_linux_arm64.tar.gz &&
+  curl -sSfL -o contrib.tgz https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.167.0/otelcol-contrib_0.167.0_linux_arm64.tar.gz &&
   tar -xzf contrib.tgz -C bin otelcol-contrib && bin/otelcol-contrib --version'
 orb -m otel-gateway -u root systemctl stop otelcol-contrib     # gateway soc-lab : même port 4317
 ```
@@ -1584,6 +1593,16 @@ EOF
 
 puis, dans la VM, en administrateur : `powershell -ExecutionPolicy Bypass -File C:\elk\contrib-gw-apply-admin.ps1` (validation, sauvegarde `agent-gw.yaml.bak-<date>`, relance, compteurs et erreurs du lancement en cours).
 
+Changement de version (18/12 : 0.166.0 → 0.167.0) : binaire Windows ARM64 téléchargé et vérifié (sha256) sur le Mac, copié avec la config :
+
+```bash
+./windows/winrun.sh - windows/configotel-win-modif.yml windows/contrib-gw-upgrade-admin.ps1 <dossier>/otelcol-contrib-0.167.0.exe <<'EOF'
+& C:\elk\otelcol-contrib-0.167.0.exe --version
+EOF
+```
+
+puis, dans la VM, en administrateur : `powershell -ExecutionPolicy Bypass -File C:\elk\contrib-gw-upgrade-admin.ps1` (validation de la config avec le nouveau binaire, sauvegarde de l'ancien `otelcol-contrib-<version>.exe` et de la config, installation, relance, vérification). Gateways : binaire extrait dans `/opt/otelcol-gw/bin-<version>/`, config validée avec, gateways arrêtées (`run-gateway.sh stop`, le binaire en cours d'exécution ne peut pas être remplacé), binaire copié dans `bin/`, `run-gateway.sh 3`.
+
 ---
 
 ## 7. Configurations complètes
@@ -1617,8 +1636,15 @@ Reconstruite le 04/12 à partir de captures d'écran, puis :
   - télémétrie interne : lecteur `periodic` vers le récepteur local `otlp/internal` (127.0.0.1:4319), pipeline `metrics/internal` vers la gateway par l'exportateur des logs (plus de jeton dans la télémétrie) ;
   - **non repris des captures** (choix du 18/12) : les règles XML de `filter/security` (les règles sur le body sont gardées, 9.17) ;
   - corrigés au passage : clé `extensions:` vide en double en tête de fichier, définition de `attributes/elasticsearch` disparue (rétablie) ;
-  - vérifié sur un collecteur de test (binaire 0.166 Linux) avec de vrais événements 4624 et 4104 : 15 champs, `NT AUTHORITY\SYSTEM` / `-\-`, catégorie `Logon` / `Executing Pipeline`. Non encore appliqué dans la VM (accès `elk` refusé par vmrun).
+  - vérifié sur un collecteur de test (binaire 0.166 Linux) avec de vrais événements 4624 et 4104 : 15 champs, `NT AUTHORITY\SYSTEM` / `-\-`, catégorie `Logon` / `Executing Pipeline`. Appliqué dans la VM le 18/12.
 - **13/12, télémétrie interne :** `service.telemetry.metrics.level` `basic` → `normal` ; ressource `data_stream.dataset=collectortelemetry`, `host.name` = `${env:COMPUTERNAME}` ; lecteur `periodic` OTLP toutes les 60 s vers HAProxy (`certificate` = CA, en-tête `Authorization: Bearer ${file:C:\otelcol-contrib\gw.token}`) ; lecteur Prometheus 127.0.0.1:8899 gardé ; connecteur `count/flow` (événements envoyés par journal) et pipeline `metrics/flow` vers la gateway (dataset `otelflow`).
+- **18/12 (soir), fiabilité de l'envoi** (choix : écrire le moins possible sur le disque du poste) :
+  - **un seul exportateur** `otlp_http/gw_a` pour tous les journaux ; **processeur `batch` retiré** (il confirmait la réception avant l'envoi : bookmark avancé, lot perdu au plantage) ; lots faits **dans la file** (`sending_queue.batch` : 500 à 1 000 événements, au plus tard 1 s) ;
+  - `sending_queue` **en mémoire uniquement**, `sizer: bytes`, `queue_size` 100 Mio, `num_consumers` 4, **`wait_for_result: true`** (le récepteur attend que son lot soit confirmé par la gateway avant de lire la suite) et **`block_on_overflow: true`** (file pleine : attente d'une place au lieu d'un refus) ; `retry_on_failure` sans limite sur l'exportateur et sur tous les récepteurs ;
+  - bookmark étendu à TaskScheduler, TerminalServices-RemoteConnectionManager (RDP) et Defender : **7 journaux critiques** ; le bookmark est la seule écriture disque de l'agent ;
+  - essais du jour non retenus : file sur disque de 250 Mo pour les journaux critiques (trop d'écritures : tous les événements critiques recopiés sur le disque, 1 à 10 Go/jour), puis deux exportateurs (critiques synchrones sans file, autres avec file en mémoire) : remplacés par l'exportateur unique avec `wait_for_result` ;
+  - **limite mesurée** (8.13, 9.27) : si l'agent s'arrête pendant une panne de la gateway, la lecture en attente (≤ `max_reads` par journal) est perdue ;
+  - exportateur **`debug` retiré** (`agent-gw.log` à 803 Mo) ; **0.167.0** (`agent.version`), mise à jour par `contrib-gw-upgrade-admin.ps1`.
 
 ```yaml
 receivers:
@@ -2153,6 +2179,8 @@ receivers:
     ignore_channel_errors: true
 
   windows_event_log/taskscheduler:
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark), envoi synchrone (logs/critiques)
+    storage: file_storage/bookmarks
     start_at: end
     event_data_format: map
     max_reads: 100
@@ -2176,6 +2204,8 @@ receivers:
 
   windows_event_log/ts_remote:
     channel: Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark), envoi synchrone (logs/critiques)
+    storage: file_storage/bookmarks
     start_at: end
     event_data_format: map
     max_reads: 100
@@ -2275,6 +2305,8 @@ receivers:
     ignore_channel_errors: true
 
   windows_event_log/defender:
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark), envoi synchrone (logs/critiques)
+    storage: file_storage/bookmarks
     start_at: end
     event_data_format: map
     max_reads: 100
@@ -2323,7 +2355,7 @@ processors:
       - { key: agent.name,      value: "${env:COMPUTERNAME}",               action: upsert }
       # 2026-12-18 : agent.id propre au poste = host.id (MachineGuid, posé par resource_detection) ; avant : valeur fixe
       - { key: agent.id,        from_attribute: host.id,                     action: upsert }
-      - { key: agent.version,   value: 0.166.0,                              action: upsert }
+      - { key: agent.version,   value: 0.167.0,                              action: upsert }
       - { key: tags,            value: "GDPR,GDPR_DP0",                      action: insert }   # ⚠ « DP0 » (zéro) ou « DPO » (lettre) ?
       - { key: environment,     value: "DEV",                                action: insert }
       # 2026-12-18 : localisation (collecte multi-régions). Valeurs par variables d'environnement du poste (GPO / MSI) :
@@ -2332,11 +2364,8 @@ processors:
       - { key: host.country,    value: "${env:OTEL_COUNTRY:-FR}",            action: upsert }
       - { key: agent.region,    value: "${env:OTEL_REGION:-lab}",            action: upsert }
 
-  # 2026-12-18 (captures) : regroupement en lots avant compression et envoi vers la gateway
-  batch:
-    send_batch_size: 500          # taille cible d'un lot : ~500 logs
-    send_batch_max_size: 1000     # plafond dur
-    timeout: 5s                   # envoi au plus tard toutes les 5 s
+  # 2026-12-18 : processeur batch RETIRÉ : il confirmait la réception avant l'envoi (bookmark avancé, lot perdu au
+  #   plantage). Les lots sont faits dans la file de l'exportateur otlp_http/gw_a (sending_queue.batch).
 
   # 2026-12-18 (captures) : limite mémoire stricte pour ne jamais impacter le poste
   memory_limiter:
@@ -2509,8 +2538,8 @@ connectors:
             default_value: inconnu
 
 extensions:
-  # 2026-12-18 (captures) : persistance du curseur de lecture Windows (bookmarks) + file d'attente d'envoi vers la
-  #   gateway. Remplace file_storage/agent (C:\otelcol-contrib\storage-gw). Captures : D:\otel165\data\queue.
+  # 2026-12-18 (captures) : persistance du curseur de lecture Windows (bookmarks) des 7 journaux critiques, SEULE
+  #   écriture disque de l'agent (la file d'envoi est en mémoire). Remplace file_storage/agent. Captures : D:\otel165\data\queue.
   file_storage/bookmarks:
     directory: C:\otelcol-contrib\data\queue
     create_directory: true
@@ -2523,13 +2552,9 @@ extensions:
     filename: C:\otelcol-contrib\gw.token
 
 exporters:
-  # 2026-12-11 : exportateur debug (sortie du collecteur : C:\otelcol-contrib\agent-gw.log) pour inspecter les événements
-  #   tels qu'envoyés à la gateway (body, attributes dont log.record.original et snr, resource). Échantillonné : 20 premiers
-  #   en détail, puis 1 sur 100. À retirer des pipelines une fois les tests terminés (le journal grossit vite).
-  debug:
-    verbosity: detailed
-    sampling_initial: 20
-    sampling_thereafter: 100
+  # 2026-12-18 : exportateur debug RETIRÉ (agent-gw.log atteignait 803 Mo). Pour inspecter de nouveau les événements,
+  #   le remettre ici et dans les pipelines logs :
+  #   debug: { verbosity: detailed, sampling_initial: 20, sampling_thereafter: 100 }
   # 2026-12-11 : OTLP HTTP au lieu de gRPC. En gRPC, la gateway refuse tout message de plus de 4 Mio (ResourceExhausted,
   #   erreur permanente : le lot entier est abandonné sans nouvel essai) ; un lot de ~60 événements 4104 (ScriptBlockText)
   #   suffisait à perdre aussi les autres événements du lot. En HTTP, la limite côté gateway est max_request_body_size.
@@ -2540,9 +2565,25 @@ exporters:
       server_name_override: otel-gateway.orb.local
     auth: { authenticator: bearertokenauth/gw }
     compression: zstd
-    # 2026-12-18 : file d'envoi EN MÉMOIRE (plus de stockage disque sur l'agent) ; seuls les curseurs de lecture des
-    #   journaux critiques sont persistants (file_storage/bookmarks)
-    sending_queue: { enabled: true }
+    # 2026-12-18 : UN SEUL exportateur pour tous les journaux. File en RAM uniquement (aucune écriture disque),
+    #   plafonnée à 100 Mio (données en attente, non compressées), lots de 500 à 1 000 événements faits DANS la file.
+    #   wait_for_result : chaque récepteur attend que SON lot soit confirmé par la gateway (après écriture dans Kafka)
+    #   avant de lire la suite -> le bookmark n'avance qu'une fois l'envoi fait : rien n'est perdu au plantage
+    #   (reprise au bookmark, doublons possibles). Les lectures de plusieurs récepteurs sont regroupées dans un même
+    #   envoi HTTP. File pleine ou gateway en panne : lecture en pause (retry_on_failure des récepteurs), les événements
+    #   restent dans le journal Windows (à agrandir par GPO).
+    sending_queue:
+      enabled: true
+      wait_for_result: true
+      block_on_overflow: true      # file pleine : le récepteur attend une place (reprise immédiate) au lieu d'un refus
+      sizer: bytes
+      queue_size: 104857600        # 100 Mio
+      num_consumers: 4
+      batch:
+        flush_timeout: 1s          # envoi au plus tard 1 s après le premier événement en attente
+        min_size: 500
+        max_size: 1000
+        sizer: items
     retry_on_failure: { enabled: true, max_elapsed_time: 0 }
 
 service:
@@ -2550,14 +2591,18 @@ service:
   pipelines:
     logs/security:
       receivers: [windows_event_log/security]
-      processors: [memory_limiter, resource_detection, filter/security, resource/agent, transform/snare, batch]
-      exporters: [otlp_http/gw_a, debug, count/flow]
+      processors: [memory_limiter, resource_detection, filter/security, resource/agent, transform/snare]   # lots : file de l'exportateur
+      exporters: [otlp_http/gw_a, count/flow]
     # logs/usbhub3 : désactivé (voir windows_event_log/usbhub3)
     logs/autres:
       receivers:
+        - windows_event_log/system                   # critique (bookmark)
+        - windows_event_log/windows_powershell       # critique (bookmark)
+        - windows_event_log/powershell_operational   # critique (bookmark)
+        - windows_event_log/taskscheduler            # critique (bookmark)
+        - windows_event_log/ts_remote                # critique (bookmark)
+        - windows_event_log/defender                 # critique (bookmark)
         - windows_event_log/setup
-        - windows_event_log/system
-        - windows_event_log/windows_powershell
         - windows_event_log/program_inventory
         - windows_event_log/auth_policy_dc
         - windows_event_log/protected_user_dc
@@ -2571,23 +2616,19 @@ service:
         - windows_event_log/lsa
         - windows_event_log/networkprofile
         - windows_event_log/ntlm
-        - windows_event_log/powershell_operational
         - windows_event_log/dsc
         - windows_event_log/smbserver_audit
         - windows_event_log/smartcard
         - windows_event_log/smbclient_operational
         - windows_event_log/smbclient_security
         - windows_event_log/smbserver_security
-        - windows_event_log/taskscheduler
-        - windows_event_log/ts_remote
         - windows_event_log/tpm
         - windows_event_log/windowsupdate
         - windows_event_log/wmi
         - windows_event_log/firewall
         - windows_event_log/printservice
-        - windows_event_log/defender
-      processors: [memory_limiter, resource_detection, resource/agent, transform/snare, batch]
-      exporters: [otlp_http/gw_a, debug, count/flow]
+      processors: [memory_limiter, resource_detection, resource/agent, transform/snare]   # lots : file de l'exportateur
+      exporters: [otlp_http/gw_a, count/flow]
     # 2026-12-13 : comptage du flux (connecteur count/flow) -> gateway (/v1/metrics) -> Elasticsearch (otelflow)
     metrics/flow:
       receivers: [count/flow]
@@ -2632,6 +2673,10 @@ service:
 - 11/12, **plusieurs gateways derrière HAProxy** : un seul fichier, paramétré par variables (`GW_NAME`, `GW_HTTP_PORT`, `GW_HEALTH_PORT`, `GW_METRICS_PORT`, `GW_MEM_LIMIT_MIB`, `GW_MEM_SPIKE_MIB`, `GW_TOKEN`, `GW_DATASET`, `GW_DS_SUFFIX`) lues dans `gateway-<i>.env` ; écoute sur 127.0.0.1 uniquement.
 - 13/12, **télémétrie interne vers Elasticsearch** : récepteur local `otlp/telemetry` (127.0.0.1:1432<i>, sans TLS), pipeline `metrics/telemetry` (récepteurs `otlp` — agents via HAProxy — et `otlp/telemetry`) → exportateur `elasticsearch/telemetry` ; `service.telemetry` : ressource `data_stream.dataset=collectortelemetry`, `host.name` / `service.instance.id` = nom de la gateway, lecteur `periodic` OTLP toutes les 30 s (le lecteur Prometheus :888<i> est gardé). En 0.166, l'exportateur `elasticsearch` est en mode OTel et route par `data_stream.*` par défaut (`mapping.mode` et `metrics_dynamic_index` n'existent plus).
 - 13/12, **comptage du flux** (dashboard Grafana, 10.2) : connecteur `count/flow` (pipeline `logs/count` branché sur le récepteur `otlp`, sans effet sur Kafka), récepteur `kafkametrics` (topic `windows-eventlog`, groupe `logstash-pool1-gw`), pipeline `metrics/flow` → `metrics-otelflow.otel-default` (clé API étendue à ce data stream).
+- 18/12 (soir), **file persistante sur disque devant Kafka** : extension `file_storage/kafka` (`/var/lib/otelcol-gw/queue/${GW_NAME}`, un dossier par gateway : le fichier `bbolt` est verrouillé par un seul processus), `sending_queue` de l'exportateur `kafka` : `storage`, `sizer: bytes`, 2 Gio, 4 consommateurs, `block_on_overflow: false` (file pleine : erreur à l'agent, qui réessaie) ; `retry_on_failure` sans limite (au lieu de 60 s). **Change le choix du 11/12** (réponse seulement après l'écriture dans Kafka) : la gateway répond dès l'écriture sur disque. Gateway tuée : la file est reprise à la relance ; Kafka en panne : les agents ne sont plus bloqués. Perte possible seulement si le disque de la gateway est perdu. Mesuré (8.13) : 0 perte, **0 doublon** (contre 523 à 1 020 doublons en mode synchrone).
+- 18/12 (soir), **file non bloquante sur `elasticsearch/telemetry`** (`sending_queue` en mémoire, `wait_for_result: false`, `block_on_overflow: false`, 10 000) : sans elle, le connecteur `count/flow`, branché sur le même récepteur que les logs, faisait attendre chaque requête d'agent jusqu'à l'export des métriques vers Elasticsearch (~10 s par moments ; 487 évts/s par connexion au lieu de 14 240 ; 500 agents : réponse médiane 39 s, 323 délais dépassés). File pleine : seules des métriques de comptage sont perdues (9.29, 8.14).
+- 18/12 (soir), **exportateur `debug` retiré** du pipeline `logs` (définition gardée en commentaire pour le remettre au besoin).
+- 18/12 (soir), **0.167.0** (`collector.version`) : aucune rupture pour ce montage (TLS serveur sans `ca_file`, ancien format de file persistante, `include`/`exclude` de `filter` : non utilisés). Ancien binaire gardé : `/opt/otelcol-gw/bin/otelcol-contrib-0.166.0`.
 - 18/12, **`log.channel` renommé `event.channel`** (agent `transform/snare`, connecteurs `count/flow` de l'agent et de la gateway, `keep_keys`) : `splunk_out` lit `event.channel` (puis `log.channel`, `channel`) ; dashboard Grafana (documents et comptages) et `analyse.py` adaptés. Transition : la gateway a gardé les deux noms le temps d'appliquer l'agent, puis `log.channel` a été retiré. La formule de `event.fingerprint` est inchangée (`[attributes][log.channel]` n'y est qu'un libellé). Vérifié sur 200 vrais événements après application de l'agent (11:52) : `event.channel` 200/200, `log.channel` 0 ; `host.region`, `host.country`, `agent.region`, `agent.id` (MachineGuid) 200/200 ; comptage par journal (`otelflow`) correct ; Splunk 200/200 (source `WinEventLog:<journal>`, `agent.region` présent), 0 doublon.
 - 18/12, **`pipeline.in` / `pipeline.out` et `mutate`** : `pipeline.name.in` / `.out` renommés `pipeline.in` / `pipeline.out` ; `pipeline.in`, `pipeline.out`, `logstash.node.in`, `logstash.node.out` posés par **`mutate`** (`replace`, nœud = `${HOSTNAME:inconnu}`, variable du processus Logstash, `inconnu` si absente) au lieu de Ruby. Restent en Ruby : `logstash.time.in` / `.out` (heure courante) et `logstash.version`. Splunk : champs indexés `pipeline.in`, `pipeline.out`, `logstash.node.in`, `logstash.node.out`. Vérifié : test de charge, 0 refus.
 - 18/12, **noms des champs de traçabilité Logstash** (version précédente, `pipeline.name.in` / `.out`, Ruby) : `pipeline.name.in` / `.out`, `logstash.node.in` / `.out`, `logstash.time.in` / `.out` (au lieu de `logstash.in.*` / `logstash.out.*`). `pool1-gw_kafka_in` ne pose plus `pipeline.name` comme simple valeur. Comme `pipeline.name` et `logstash.node` étaient déjà des `keyword` dans les index en cours, **rollover** des data streams `logs-windowseventlogreceiver_gw_kafka-default` et `logs-loadtest_gw_kafka-default` (index `…-000002`) juste après le rechargement de Logstash : 0 refus. `elasticsearch_out` ne pose les champs `.out` que si `logstash.node.in` existe (flux Windows) : pour les autres entrées (syslog, winlog…), `pipeline.name` reste une simple valeur. Splunk : champs indexés `pipeline.name.in`, `logstash.node.in`, `pipeline.name.out`, `logstash.node.out`. Vérifié sur un vrai événement (ES et Splunk).
@@ -2651,7 +2696,7 @@ service:
 - 11/12, **réponse après écriture dans Kafka** : processeur `batch/kafka` retiré du pipeline, `sending_queue` de l'exportateur `kafka` désactivée, `retry_on_failure` limité à 60 s. L'agent (via HAProxy) ne reçoit 200 qu'une fois les événements écrits dans Kafka ; sinon il reçoit une erreur et réessaie. Avec `batch`, une gateway tuée perdait ce qu'elle avait déjà acquitté (2 715 événements, 9.19).
 
 ```yaml
-# Gateway OTel Contrib 0.166.0 — architecture retenue : agent → gateway → Kafka ← Logstash → Elasticsearch.
+# Gateway OTel Contrib 0.167.0 (0.166.0 jusqu au 2026-12-18) — architecture retenue : agent → gateway → Kafka ← Logstash → Elasticsearch.
 # FICHIER UNIQUE (2026-12-07) : réception, mise en forme et envoi vers Kafka. Remplace l'assemblage
 # gw-transform-*.yaml + gw-transform-snr.yaml + gw-a-kafka.yaml (+ gw-a-capture.yaml) du test A/B.
 # La transformation snr est faite par l'AGENT (windows/configotel-win-modif.yml) ; la gateway ne fait que relayer.
@@ -2693,6 +2738,16 @@ extensions:
   bearertokenauth/agents:
     scheme: Bearer
     tokens: ["${env:GW_TOKEN}"]
+  # 2026-12-18 : FILE PERSISTANTE sur disque devant Kafka (exportateur kafka). Un dossier par gateway (bbolt verrouille
+  #   son fichier : deux processus ne peuvent pas partager le même). Survit à l'arrêt ou au plantage de la gateway :
+  #   à la relance, la file est reprise et envoyée à Kafka.
+  file_storage/kafka:
+    directory: /var/lib/otelcol-gw/queue/${env:GW_NAME}
+    create_directory: true
+    compaction:
+      on_start: true
+      on_rebound: true
+      directory: /var/lib/otelcol-gw/queue/${env:GW_NAME}
   health_check:
     endpoint: 127.0.0.1:${env:GW_HEALTH_PORT}      # sondé par HAProxy (option httpchk)
 
@@ -2742,7 +2797,7 @@ processors:
     attributes:
       - { key: collector.name,    value: "${env:GW_NAME}",        action: upsert }
       - { key: collector.type,    value: gateway,                 action: upsert }
-      - { key: collector.version, value: 0.166.0,                 action: upsert }
+      - { key: collector.version, value: 0.167.0,                 action: upsert }
       - { key: collector.region,  value: "${env:GW_REGION:-lab}", action: upsert }
 
   # 2026-12-13 : ressource des métriques de flux : dataset otelflow, gateway qui a compté
@@ -2862,6 +2917,15 @@ exporters:
       - https://es02.elk-lab.orb.local:9200
       - https://es03.elk-lab.orb.local:9200
     api_key: ${env:GW_ES_APIKEY}
+    # 2026-12-18 : file en mémoire NON bloquante. Sans elle, le connecteur count/flow (branché sur le récepteur otlp des
+    #   logs) attendait l'export vers Elasticsearch : chaque requête d'agent pouvait attendre ~10 s (test de charge :
+    #   487 évts/s par connexion au lieu de 14 240). File pleine : seules des métriques de comptage sont perdues, jamais
+    #   de logs.
+    sending_queue:
+      enabled: true
+      wait_for_result: false
+      block_on_overflow: false
+      queue_size: 10000
     tls:
       ca_file: /etc/otelcol-contrib/certs/ca.crt
     # 0.166 : mode OTel natif et routage par data_stream.* par défaut -> metrics-collectortelemetry.otel-default
@@ -2879,27 +2943,34 @@ exporters:
       compression: zstd
       required_acks: -1                     # tous les réplicas
       max_message_bytes: 1000000
+    # 2026-12-18 : file PERSISTANTE sur disque (file_storage/kafka) au lieu de l'envoi synchrone du 11/12.
+    #   La gateway répond à l'agent dès que le lot est écrit dans la file sur disque (et non plus après Kafka) :
+    #   - gateway tuée ou relancée : la file est reprise à la relance, rien de perdu ;
+    #   - Kafka en panne : les agents ne sont plus bloqués, la file absorbe (jusqu'à queue_size) ;
+    #   - file pleine : refus (block_on_overflow: false) -> erreur à l'agent qui garde ses lots et réessaie.
+    #   Perte possible seulement si le disque de la gateway est perdu avant l'envoi (production : disque fiable).
     sending_queue:
-      enabled: false                        # envoi synchrone : acquittement de l'agent APRÈS l'écriture dans Kafka (voir batch/kafka)
+      enabled: true
+      storage: file_storage/kafka
+      sizer: bytes
+      queue_size: 2147483648               # 2 Gio par gateway
+      num_consumers: 4
+      block_on_overflow: false
     retry_on_failure:
       enabled: true
-      max_elapsed_time: 60s                 # au-delà, erreur à l'agent qui réessaie (avant le timeout server 120 s de HAProxy)
+      max_elapsed_time: 0                   # la file est sur disque : nouveaux essais sans limite (Kafka en panne)
 
-  # 2026-12-11 : exportateur debug (journal du service : journalctl -u otelcol-gateway-<i>) pour inspecter les événements
-  #   tels qu'envoyés à Kafka. Échantillonné : les 10 premiers en détail, puis 1 sur 200, pour ne pas saturer le journal.
-  #   À retirer (de la liste exporters du pipeline) une fois les tests terminés.
-  debug:
-    verbosity: detailed
-    sampling_initial: 10
-    sampling_thereafter: 200
+  # 2026-12-18 : exportateur debug RETIRÉ (tests terminés). Pour inspecter de nouveau les événements envoyés à Kafka
+  #   (journalctl -u otelcol-gateway-<i>), le remettre ici et dans le pipeline logs :
+  #   debug: { verbosity: detailed, sampling_initial: 10, sampling_thereafter: 200 }
 
 service:
-  extensions: [bearertokenauth/agents, health_check]
+  extensions: [bearertokenauth/agents, health_check, file_storage/kafka]
   pipelines:
     logs:
       receivers: [otlp]
       processors: [memory_limiter, resource/collector, transform/raw]
-      exporters: [kafka, debug]
+      exporters: [kafka]
     # 2026-12-13 : comptage du flux par poste et par journal, et état de Kafka -> Elasticsearch (otelflow)
     logs/count:
       receivers: [otlp]
@@ -3004,8 +3075,8 @@ r sh -c "set -a; . /etc/otelcol-gw/gateway-1.env; /opt/otelcol-gw/bin/otelcol-co
   && echo "    gateway.yaml : valide"
 
 echo "==> Configuration de HAProxy"
-# certificat présenté aux agents : celui de la gateway (certificat + clé dans un même fichier, mode 600)
-r sh -c 'umask 077; mkdir -p /etc/haproxy/certs; cat /etc/otelcol-gw/certs/otel-gateway.crt /etc/otelcol-gw/certs/otel-gateway.key > /etc/haproxy/certs/otel-gateway.pem'
+# 2026-12-18 : HAProxy en passthrough TLS (mode tcp) : il ne présente plus de certificat, le TLS est terminé par les
+#   gateways. /etc/haproxy/certs/otel-gateway.pem n'est plus écrit (ni utilisé).
 servers=""
 for i in $(seq 1 "$N"); do servers+="    server gw$i 127.0.0.1:1431$i check port 1313$i no-check-ssl\n"; done
 # awk -v traduit les « \n » de $servers en retours à la ligne
@@ -3606,60 +3677,64 @@ Dans `alerting/data-views.json` (recréées par `./alerting/deploy.sh`). Champs 
 
 ### 7.12 HAProxy — `otel-gateway/haproxy.cfg`
 
-Modèle : `run-gateway.sh` remplace la ligne du marqueur par une ligne `server gw<i> 127.0.0.1:1431<i> check port 1313<i> no-check-ssl` par gateway. Points clés :
-- répartition **par requête** (`balance roundrobin`, HTTP/1.1, `http-reuse safe`) : une requête OTLP = un lot de l'agent ;
-- santé : `GET /` sur l'extension `health_check` de chaque gateway, toutes les 2 s, retrait après 2 échecs ;
-- `retry-on conn-failure empty-response response-timeout 503`, `retries 3`, `option redispatch` : une requête refusée ou coupée est rejouée sur une autre gateway. HAProxy ne rejoue que les requêtes qu'il a gardées en entier (`tune.bufsize` 64 Kio) ; au-delà, c'est l'agent qui réessaie ;
-- `timeout server 120s` : la gateway répond après l'écriture dans Kafka, qui peut attendre jusqu'à 60 s (`retry_on_failure`).
+Modèle : `run-gateway.sh` remplace la ligne du marqueur par une ligne `server gw<i> 127.0.0.1:1431<i> check port 1313<i> no-check-ssl` par gateway. Depuis le 18/12, **passthrough TLS** (mode tcp). Points clés :
+- HAProxy ne déchiffre rien : la connexion TLS de l'agent va telle quelle à une gateway, qui termine le TLS et vérifie le jeton ;
+- répartition **par connexion** (`balance leastconn`) : un agent reste sur la même gateway tant que sa connexion (keep-alive) vit ; après une relance de gateway, les connexions déjà reportées ailleurs y restent (8.13 : la gateway relancée n'a rien reçu pendant le test) ;
+- santé : `GET /` en clair sur l'extension `health_check` de chaque gateway, toutes les 2 s, retrait après 2 échecs ; `on-marked-down shutdown-sessions` coupe les connexions d'une gateway déclarée en panne (les agents se reconnectent ailleurs) ;
+- plus de nouvel essai HTTP par HAProxy (503, réponse vide) : c'est l'agent qui réessaie ; `retries 3` + `option redispatch` pour une connexion refusée ;
+- `timeout client/server 120s` : gros lots ;
+- `maxconn 100000` (global et frontend, 18/12) : en passthrough, chaque agent garde sa connexion ; 65 000 agents ≈ 65 000 connexions. Avec 4 096 (avant), les agents au-delà étaient refusés. HAProxy fixe lui-même ses descripteurs (200 059) ;
+- avant le 18/12 : mode http (TLS terminé et rechiffré, répartition par requête, `retry-on … 503`).
 
 ```haproxy
 # HAProxy 3.0 — répartiteur entre les agents OTel et les gateways (collecteurs) OTel Contrib.
-#   agent (OTLP HTTP, TLS + jeton) -> HAProxy :4318 -> gateway-1..N (127.0.0.1:1431<i>, TLS) -> Kafka
+#   agent (OTLP HTTP, TLS + jeton) -> HAProxy :4318 (TCP, passthrough) -> gateway-1..N (127.0.0.1:1431<i>, TLS) -> Kafka
 # Machine OrbStack otel-gateway (192.168.139.138). Déployé par otel-gateway/run-gateway.sh, qui remplace la ligne
 # marqueur de la section backend par une ligne « server » par gateway lancée.
 #
-# Choix :
-#   - mode http (L7) : chaque requête OTLP (= un lot de l'agent) est répartie, même sur une connexion gardée ouverte
-#     par l'agent ; en mode tcp (L4), un agent resterait collé à la même gateway tant que sa connexion vit ;
-#   - TLS terminé ici (certificat de la gateway, inchangé pour les agents : même nom, même IP, même port 4318) et
-#     rechiffré vers les gateways (en production, elles sont sur d'autres machines) ;
-#   - le jeton (en-tête Authorization) est transmis tel quel : ce sont les gateways qui le vérifient ;
-#   - santé : extension health_check de chaque gateway (HTTP, 1313<i>) ; une gateway arrêtée ou saturée sort du lot ;
-#   - nouvel essai sur une autre gateway si la connexion échoue ou si la gateway répond 503 (contre-pression du
-#     memory_limiter) ; au-delà, l'agent réessaie lui-même (retry_on_failure, file sur disque).
+# 2026-12-18 : PASSTHROUGH TLS (mode tcp). HAProxy ne déchiffre plus rien : la connexion TLS de l'agent est transmise
+#   telle quelle à une gateway, qui termine le TLS (certificat otel-gateway.orb.local, même nom et même IP pour l'agent)
+#   et vérifie le jeton. Aucune donnée en clair sur HAProxy, plus de certificat ni de clé à y déposer.
+#   Conséquences par rapport au mode http (avant le 18/12) :
+#   - répartition PAR CONNEXION (et non plus par requête) : un agent reste sur la même gateway tant que sa connexion
+#     vit (keep-alive) ; sur un parc de milliers d'agents, la charge reste répartie ;
+#   - plus de nouvel essai HTTP par HAProxy (503, réponse vide) : c'est l'agent qui réessaie (retry_on_failure) ;
+#     HAProxy redistribue seulement si la connexion à une gateway échoue (option redispatch) ;
+#   - santé inchangée : extension health_check de chaque gateway (HTTP en clair, 1313<i>), une gateway arrêtée ou
+#     saturée sort du lot ; ses connexions en cours sont coupées (on-marked-down) et les agents se reconnectent ailleurs.
 global
     log stdout format short local0 info
-    maxconn 4096
-    tune.bufsize 65536                       # requêtes jusqu'à 64 Kio rejouables telles quelles par HAProxy (retry-on)
+    # 2026-12-18 : en passthrough, chaque agent garde sa connexion ouverte : 65 000 agents = ~65 000 connexions
+    #   (+ reconnexions). 4096 refusait les agents au-delà. HAProxy calcule lui-même le nombre de descripteurs
+    #   (~2 par connexion) ; LimitNOFILE du service : 1 048 576.
+    maxconn 100000
 
 defaults
-    mode http
+    mode tcp
     log global
-    option httplog
+    option tcplog
     option dontlognull
     timeout connect 5s
     timeout client 120s
     timeout server 120s                      # gros lots (jusqu'à 64 Mio) et contre-pression Kafka
-    timeout http-request 60s
-    timeout http-keep-alive 60s
     retries 3
-    option redispatch                        # nouvel essai sur une AUTRE gateway
+    option redispatch                        # connexion refusée : nouvel essai sur une AUTRE gateway
 
-frontend otlp_http
-    bind :4318 ssl crt /etc/haproxy/certs/otel-gateway.pem alpn http/1.1
+frontend otlp_tls
+    bind :4318                               # pas de « ssl » : le TLS est transmis tel quel à la gateway
+    maxconn 100000
     default_backend otel_gateways
 
 backend otel_gateways
-    balance roundrobin
-    http-reuse safe
+    balance leastconn                        # connexions longues (keep-alive) : la gateway la moins chargée
     option httpchk GET /
     http-check expect status 200
-    retry-on conn-failure empty-response response-timeout 503
-    default-server ssl verify required ca-file /etc/otelcol-contrib/certs/ca.crt verifyhost otel-gateway.orb.local sni str(otel-gateway.orb.local) check inter 2s fall 2 rise 2
+    default-server check inter 2s fall 2 rise 2 on-marked-down shutdown-sessions
     @@SERVERS@@ (remplacé au déploiement)
 
 # Statistiques et métriques de HAProxy (lab : sans authentification, écoute locale)
 frontend stats
+    mode http
     bind 127.0.0.1:8404
     http-request use-service prometheus-exporter if { path /metrics }
     stats enable
@@ -4246,6 +4321,1365 @@ $r | ConvertTo-Json | Set-Content C:\elk\agent-crash-report.json -Encoding UTF8
 $r | Format-List
 ```
 
+### 7.17 Panne de la gateway et plantage de l'agent — `windows/agent-test/agent-outage-crash-admin.ps1`
+
+HAProxy arrêté depuis le Mac avant le lancement ; comparaison ensuite (journaux Windows ↔ Elasticsearch / Splunk par journal et `event.record_id`). Résultats en 8.13.
+
+```powershell
+# Test : gateway INJOIGNABLE + agent tué pendant l'attente, puis relancé (perte entre bookmark et confirmation ?).
+# Prérequis : HAProxy arrêté sur otel-gateway (fait depuis le Mac) : l'agent ne peut plus rien envoyer.
+# À lancer dans un PowerShell « Exécuter en tant qu'administrateur » :
+#
+#   powershell -ExecutionPolicy Bypass -File C:\elk\agent-outage-crash-admin.ps1
+#
+# 1. vérifie que la gateway est injoignable (sinon : arrêt, le test n'aurait pas de sens) ;
+# 2. relève le dernier RecordId des journaux Windows PowerShell et PowerShell/Operational (journaux critiques, bookmark) ;
+# 3. écrit des événements (20 lancements de PowerShell : 400/403/600, 4104, 40961/40962, 53504…) ;
+# 4. attend 40 s : l'agent les lit et reste bloqué (gateway injoignable) ;
+# 5. tue l'agent (Stop-Process -Force), attend 10 s, relance la tâche otelcol-contrib-gw ;
+# 6. écrit 5 événements de contrôle ;
+# 7. écrit C:\elk\agent-outage-crash-report.json (plages de RecordId, heures).
+# Ensuite (depuis le Mac) : HAProxy relancé, puis comparaison Windows <-> Elasticsearch / Splunk.
+$ErrorActionPreference = 'Continue'   # 2026-12-18 : le rapport doit être écrit même si une étape échoue
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')) {
+  throw "Lancer ce script dans un PowerShell « Exécuter en tant qu'administrateur »." }
+$logs = 'Windows PowerShell', 'Microsoft-Windows-PowerShell/Operational'
+function Last($l) { try { (Get-WinEvent -LogName $l -MaxEvents 1 -ErrorAction Stop).RecordId } catch { -1 } }
+function Save { $r | ConvertTo-Json -Depth 4 | Set-Content C:\elk\agent-outage-crash-report.json -Encoding UTF8 }
+function Burst($n, $tag) { 1..$n | ForEach-Object { powershell -NoProfile -Command "Write-Output '$tag-$_'" | Out-Null } }
+
+"==> 1. gateway"
+if ((Test-NetConnection 192.168.139.138 -Port 4318 -WarningAction SilentlyContinue).TcpTestSucceeded) {
+  throw "La gateway (HAProxy :4318) répond encore : l'arrêter d'abord depuis le Mac." }
+"    injoignable : OK"
+$r = [ordered]@{ start = (Get-Date).ToUniversalTime().ToString('o'); logs = [ordered]@{} }
+foreach ($l in $logs) { $r.logs[$l] = [ordered]@{ first = (Last $l) + 1 } }
+
+"==> 2. événements pendant la panne (20 lancements de PowerShell)"
+Burst 20 'elk-outage-test'
+foreach ($l in $logs) { $r.logs[$l].last_burst = Last $l }
+"    attente 40 s (lecture par l'agent, envoi bloqué)"
+Start-Sleep 40
+
+"==> 3. agent tué"
+$p = Get-Process otelcol-contrib -ErrorAction SilentlyContinue
+$r.killed_pids = @($p | ForEach-Object Id)
+$p | Stop-Process -Force
+$r.killed_at = (Get-Date).ToUniversalTime().ToString('o'); Save
+foreach ($l in $logs) { $r.logs[$l].last_at_kill = Last $l }
+Start-Sleep 10
+"==> 4. agent relancé"
+Start-ScheduledTask -TaskName otelcol-contrib-gw
+$r.restarted_at = (Get-Date).ToUniversalTime().ToString('o'); Save
+Start-Sleep 30
+"==> 5. événements de contrôle"
+Burst 5 'elk-outage-after'
+foreach ($l in $logs) { $r.logs[$l].last = Last $l }
+$r.end = (Get-Date).ToUniversalTime().ToString('o')
+Save
+"==> rapport : C:\elk\agent-outage-crash-report.json"
+$r.logs.GetEnumerator() | ForEach-Object { "    $($_.Key) : RecordId $($_.Value.first) -> $($_.Value.last)" }
+"Prévenir Claude : relancer HAProxy, puis comparer."
+```
+
+### 7.18 Mise à jour du binaire de l'agent — `windows/contrib-gw-upgrade-admin.ps1`
+
+```powershell
+# Mise à jour du BINAIRE de l'agent OTel Contrib de win11-elk (tâche SYSTEM « otelcol-contrib-gw »), avec sa config.
+# À lancer dans un PowerShell « Exécuter en tant qu'administrateur » :
+#
+#   powershell -ExecutionPolicy Bypass -File C:\elk\contrib-gw-upgrade-admin.ps1
+#   powershell -ExecutionPolicy Bypass -File C:\elk\contrib-gw-upgrade-admin.ps1 -NewExe C:\elk\otelcol-contrib-0.167.0.exe
+#
+# 1. valide la config C:\elk\configotel-win-modif.yml AVEC le nouveau binaire (rien n'est modifié si elle est invalide) ;
+# 2. arrête la tâche et le collecteur ;
+# 3. garde l'ancien binaire (otelcol-contrib-<ancienne version>.exe) et l'ancienne config (agent-gw.yaml.bak-<date>) ;
+# 4. installe le nouveau binaire et la config, relance la tâche ;
+# 5. vérification après 45 s (version, processus, compteurs, erreurs depuis le démarrage).
+# Retour arrière : copier otelcol-contrib-<ancienne version>.exe sur otelcol-contrib.exe (tâche arrêtée) et relancer.
+param([string]$NewExe = 'C:\elk\otelcol-contrib-0.167.0.exe', [string]$Config = 'C:\elk\configotel-win-modif.yml')
+$ErrorActionPreference = 'Stop'
+$dir = 'C:\otelcol-contrib'
+$exe = "$dir\otelcol-contrib.exe"
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')) {
+  throw "Lancer ce script dans un PowerShell « Exécuter en tant qu'administrateur »." }
+foreach ($f in $NewExe, $Config, $exe) { if (-not (Test-Path $f)) { throw "Fichier absent : $f" } }
+
+$old = ((& $exe --version) -split ' ')[-1]
+$new = ((& $NewExe --version) -split ' ')[-1]
+"==> version en place : $old ; nouvelle : $new"
+
+"==> 1. Validation de $Config avec $new"
+& $NewExe validate --config $Config
+if ($LASTEXITCODE -ne 0) { throw "Configuration invalide avec $new : rien n'a été modifié." }
+
+"==> 2. Arrêt"
+Stop-ScheduledTask -TaskName otelcol-contrib-gw -ErrorAction SilentlyContinue
+Get-Process otelcol-contrib -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep 3
+
+"==> 3. Sauvegardes et installation"
+$stamp = Get-Date -Format 'yyyyMMdd-HHmm'
+if (-not (Test-Path "$dir\otelcol-contrib-$old.exe")) { Copy-Item $exe "$dir\otelcol-contrib-$old.exe" }
+Copy-Item "$dir\agent-gw.yaml" "$dir\agent-gw.yaml.bak-$stamp" -Force
+Copy-Item $NewExe $exe -Force
+Copy-Item $Config "$dir\agent-gw.yaml" -Force
+"    ancien binaire : otelcol-contrib-$old.exe ; ancienne config : agent-gw.yaml.bak-$stamp"
+
+"==> 4. Démarrage"
+Start-ScheduledTask -TaskName otelcol-contrib-gw
+Start-Sleep 45
+"    version : $(& $exe --version)"
+$proc = Get-Process otelcol-contrib -ErrorAction SilentlyContinue
+"    processus : $(if ($proc) { 'pid ' + ($proc.Id -join ',') } else { 'ABSENT' })"
+try {
+  $m = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8899/metrics -TimeoutSec 5).Content -split "`n"
+  $m | Where-Object { $_ -match '^otelcol_(receiver_accepted|exporter_sent|exporter_send_failed)_log_records' } | ForEach-Object { "    $_" }
+} catch { "    métriques indisponibles : $($_.Exception.Message)" }
+$log = @(Get-Content "$dir\agent-gw.log" -Tail 3000 -ErrorAction SilentlyContinue)
+$ready = @(0..([Math]::Max(0, $log.Count - 1)) | Where-Object { $log[$_] -match 'Everything is ready' })
+if ($ready.Count -eq 0) { "    collecteur pas (encore) prêt" } else {
+  $from = $ready[-1]
+  "    démarré : $($log[$from].Substring(0, [Math]::Min(29, $log[$from].Length)))"
+  $err = @(($from + 1)..([Math]::Max($from + 1, $log.Count - 1)) | Where-Object { $_ -lt $log.Count -and $log[$_] -match '\terror\t' })
+  "    erreurs depuis ce démarrage : $($err.Count)"
+  $err | Select-Object -Last 3 | ForEach-Object { "      $($log[$_].Substring(0, [Math]::Min(220, $log[$_].Length)))" }
+}
+"Terminé."
+```
+
+### 7.19 Abonnements WEC nettoyés et leur traduction OTel — `windows/wec/`
+
+Les 3 abonnements WEC du SOC (`Custom-SG-01`, `Custom-02`, `Custom-03`, qui alimentent les journaux WEC-01 à WEC-03) ont été transcrits le 24/12 depuis des photos de l'éditeur, puis nettoyés. Les numéros de requête (`Query Id`) d'origine sont conservés.
+
+| Fichier | Rôle |
+|---|---|
+| `WEC-01-Custom-SG-01.xml`, `WEC-02-Custom-02.xml`, `WEC-03-Custom-03.xml` | Abonnements nettoyés : 22, 31 et 2 requêtes ; 48, 44 et 2 `Select` |
+| `README.md` | Liste des corrections, points à vérifier, comparaison avec l'agent |
+| `gen_wec_receivers.py` | Traduction en 24 récepteurs `windows_event_log` → `otel-receivers-wec.yml` |
+| `build_agent_variants.py` | Construction des 3 variantes de config de l'agent (7.20) |
+| `fmt_queries.py` | Mise en forme des filtres XML (modèle ci-dessous) |
+
+Corrections apportées aux abonnements (le détail des erreurs est en 9.30) :
+- **Filtre de 30 jours `TimeCreated[timediff(@SystemTime) <= 2628000000]`** placé à l'intérieur de `System[...]` sur tous les `Select`. Il manquait sur les requêtes les plus volumineuses, notamment WEC-03 (4624, 4625, 4634, 4688), PowerShell, WMI et RDP.
+- **WEC-02 requête 9 (4648) corrigée** : le filtre de date était hors de `System[...]`, donc 4648 n'était jamais collecté ; l'exclusion ne visait que `taskhost.exe`, elle couvre maintenant aussi `taskhostw.exe`.
+- **WEC-02 requête 28** : 4621 est désormais cherché dans Security, son vrai journal.
+- **4720 (création de compte) ajouté** dans WEC-03 requête 0 : aucun abonnement ne le collectait.
+- **Doublons retirés** : 4776, 4778 et 4779 ne sont plus collectés que par WEC-01 ; 4817 n'est plus collecté que par WEC-02 requête 25.
+- **Commentaires corrigés** : WEC-01 requête 6 (le filtre s'arrête à 4701 ; 4702 est dans WEC-03) et requête 16 (4689, pas 4699).
+
+Ce qui n'a pas changé : réglages d'envoi (`Delivery`, lots de 5 000 événements, 5 min d'attente maximum), transport, format, `LogFile` et `AllowedSource*`.
+
+Traduction en récepteurs OTel :
+- **un récepteur par journal**, avec le nom déjà utilisé par l'agent quand le journal y existe ;
+- **pas de filtre de 30 jours** : il ne servait qu'au premier envoi WEC (`ReadExistingEvents`) ; l'agent démarre en fin de journal (`start_at: end`) puis reprend là où il s'était arrêté ;
+- **Security découpé en plusieurs `<Query>`**, pour que le `Suppress` du compte SYSTEM (WEC-02 requête 8) ne s'applique qu'à ses propres EventID (9.30) ;
+- **au plus 20 conditions par `Select`**.
+
+### 7.20 Variantes de config de l'agent — `windows/agent-variantes/`
+
+Générées par `windows/wec/build_agent_variants.py`. Les processeurs, l'exportateur, les extensions et la télémétrie sont **identiques** dans les trois : seuls les récepteurs `windows_event_log` et la liste du pipeline `logs/autres` changent.
+
+| Fichier | Récepteurs | Contenu |
+|---|---|---|
+| `configotel-agent-winlogbeat.yml` | 32 | La config actuelle (`windows/configotel-win-modif.yml`, issue de Winlogbeat) ; seule la présentation des filtres change |
+| `configotel-agent-wec.yml` | 24 | Traduction des 3 abonnements WEC nettoyés |
+| `configotel-agent-fusion.yml` | 35 | Union des deux ; **installée sur win11-elk depuis le 24/12** |
+
+Comparaison entre Winlogbeat et WEC :
+
+| | Récepteurs |
+|---|---|
+| Communs (21) | security, system, setup, windows_powershell, powershell_operational, dsc, taskscheduler, wmi, windowsupdate, forwarding, smartcard, program_inventory, auth_policy_dc, protected_user_dc, ntlm, driverframework, firewall, bits, codeintegrity, dhcp, kernel_pnp |
+| WEC seulement (3) | **application** (installations MSI, plantages d'applications, Audit-CVE, profils temporaires, Duo) · **ts_lsm** (sessions RDP) · **rdpclient** (connexions RDP sortantes, 1024) |
+| Winlogbeat seulement (11) | capi2, lsa, networkprofile, printservice, smbclient_operational, smbclient_security, smbserver_audit, smbserver_security, ts_remote, defender, tpm |
+
+Principaux écarts dans les récepteurs communs :
+- **security** : WEC collecte en plus 4621, 4741–4766, 4775–4778, 4780, 4781, 4801–4803, 4817, 4956, 4957, 5025, 5028, 5029, 5033, 5034, 5038, 5137, 5142 et 6420–6423 ; Winlogbeat collecte en plus 4616, 4907 et 5178, ainsi que 12 et 13, qui n'existent pas dans Security.
+- **system** : WEC collecte en plus 12, 13, 219, 1126, 7026, 7031, 7032, 7034, 7040, 16962–16969 et tout le fournisseur Eventlog ; Winlogbeat cherche 4621 dans System, la même erreur que WEC.
+- **taskscheduler** : WEC ajoute 102.
+- **firewall** : Winlogbeat prend tout le journal ; WEC ne garde que 2004–2006, 2009 et 2033.
+
+Règles de la fusion :
+- **Security** :
+  - union des EventID des deux sources ;
+  - 12 et 13 retirés ;
+  - le `Suppress` du compte SYSTEM de WEC n'est pas repris, car Winlogbeat collectait déjà ces événements en entier ;
+  - 4662 collecté en entier ;
+  - 4648 exclut `taskhost.exe` et `taskhostw.exe` ;
+  - 4657 limité aux opérations 1904, 1905 et 1906.
+- **System** : les filtres WEC et Winlogbeat sont combinés ; 4621 passe dans Security.
+- **taskscheduler** : version WEC.
+- **Autres journaux communs** : bloc Winlogbeat, dont le filtre contient déjà celui de WEC.
+- **Nouveaux récepteurs** : `application`, `ts_lsm` et `rdpclient`, venus de WEC.
+- **Récepteurs propres à Winlogbeat** : les 11 sont gardés.
+- **Reprise de lecture (bookmark)** : mêmes 7 journaux critiques qu'avant.
+
+**Présentation des filtres XML (règle du lab, 24/12).** Tous les `<Select>` des configs OTel suivent ce modèle, produit et vérifié par `fmt_queries.py` :
+
+```xml
+          <Select Path="Security">
+            *[System[Provider[@Name='X'] and Level=2 and (
+              EventID=1 or EventID=2 or EventID=3 or EventID=4 or
+              EventID=5 or
+              (EventID &gt;= 10 and EventID &lt;= 20)
+            )]]
+            and *[EventData[...]]
+          </Select>
+```
+
+- 4 EventID simples par ligne ; chaque plage seule sur sa ligne ;
+- `)]]` sur sa propre ligne ;
+- les conditions sur la source ou le niveau sur la ligne d'ouverture `*[System[` ;
+- une condition hors de `System` (`EventData`, `UserData`) après `)]]`, sur sa propre ligne.
+
+La mise en forme ne change que la présentation : le générateur vérifie que les filtres sont identiques avant et après chaque écriture.
+
+Pour installer une variante : la copier dans `C:\elk\`, puis lancer en administrateur `contrib-gw-apply-admin.ps1 -Config C:\elk\<variante>.yml`. Pour vérifier chaque filtre sur le poste : `windows/agent-test/replay-queries-admin.ps1 -Json C:\elk\<variante>-queries.json`, en administrateur, car Security, CAPI2 et les journaux SMB ne sont pas lisibles autrement.
+
+Config installée sur win11-elk depuis le 24/12 :
+
+```yaml
+# VARIANTE 3 : FUSION (union Winlogbeat + WEC ; 12/13 retirés de Security, 4621 déplacé dans Security) — généré le 2026-12-24 par windows/wec/build_agent_variants.py à partir de windows/configotel-win-modif.yml.
+# Processeurs, exportateur, extensions et télémétrie identiques à la config actuelle ; seuls les récepteurs changent.
+receivers:
+  # 2026-12-18 (captures) : récepteur dédié à la télémétrie interne de l'agent (service.telemetry ci-dessous),
+  #   transmise à la gateway par l'exportateur des logs (pipeline metrics/internal) : plus de jeton dans la télémétrie
+  otlp/internal:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4319
+  windows_event_log/security:
+    # WEC : fusion Winlogbeat + WEC-01/02/03
+    # filter/security (pipeline logs/security) s'applique toujours après la lecture
+    start_at: end
+    storage: file_storage/bookmarks          # critique : curseur de lecture persistant
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 5s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Security">
+          <!-- Union Winlogbeat + WEC. Plus de Suppress du compte SYSTEM (WEC-02 q8) : l'agent les collectait déjà. 4662 complet (l'agent le collectait sans filtre de Task). 12 et 13 retirés (ils sont dans System). -->
+          <Select Path="Security">
+            *[System[(
+              EventID=1100 or EventID=1102 or EventID=4608 or EventID=4610 or
+              EventID=4611 or EventID=4614 or EventID=4616 or EventID=4621 or
+              EventID=4622 or
+              (EventID &gt;= 4624 and EventID &lt;= 4627) or
+              EventID=4634 or EventID=4647 or EventID=4649 or EventID=4656 or
+              EventID=4658 or EventID=4660 or EventID=4662 or EventID=4663 or
+              EventID=4670
+            )]]
+          </Select>
+          <Select Path="Security">
+            *[System[(
+              (EventID &gt;= 4672 and EventID &lt;= 4675) or
+              EventID=4688 or EventID=4689 or
+              (EventID &gt;= 4697 and EventID &lt;= 4707) or
+              (EventID &gt;= 4713 and EventID &lt;= 4720) or
+              (EventID &gt;= 4722 and EventID &lt;= 4735) or
+              (EventID &gt;= 4737 and EventID &lt;= 4782) or
+              EventID=4793 or EventID=4794 or
+              (EventID &gt;= 4798 and EventID &lt;= 4803) or
+              EventID=4817 or EventID=4826 or
+              (EventID &gt;= 4864 and EventID &lt;= 4867)
+            )]]
+          </Select>
+          <Select Path="Security">
+            *[System[(
+              EventID=4902 or
+              (EventID &gt;= 4904 and EventID &lt;= 4908) or
+              EventID=4912 or
+              (EventID &gt;= 4944 and EventID &lt;= 4954) or
+              (EventID &gt;= 4956 and EventID &lt;= 4958) or
+              EventID=4964 or EventID=4985 or EventID=5024 or EventID=5025 or
+              (EventID &gt;= 5027 and EventID &lt;= 5030) or
+              (EventID &gt;= 5032 and EventID &lt;= 5035) or
+              EventID=5037 or EventID=5038 or
+              (EventID &gt;= 5136 and EventID &lt;= 5142)
+            )]]
+          </Select>
+          <Select Path="Security">
+            *[System[(
+              EventID=5144 or EventID=5145 or EventID=5168 or EventID=5178 or
+              (EventID &gt;= 5376 and EventID &lt;= 5378) or
+              EventID=5632 or EventID=5633 or EventID=6144 or EventID=6145 or
+              EventID=6281 or EventID=6410 or EventID=6416 or
+              (EventID &gt;= 6419 and EventID &lt;= 6424)
+            )]]
+          </Select>
+        </Query>
+        <Query Id="2" Path="Security">
+          <!-- 4648 sauf taskhost.exe (agent) et taskhostw.exe (WEC-02 q9 corrigée) -->
+          <Select Path="Security">
+            *[System[(
+              EventID=4648
+            )]]
+          </Select>
+          <Suppress Path="Security">
+            *[System[EventID=4648]] and
+            *[EventData[Data[@Name='ProcessName']='C:\Windows\System32\taskhost.exe' or
+                        Data[@Name='ProcessName']='C:\Windows\System32\taskhostw.exe' or
+                        Data[@Name='ProcessName']='C:\Windows\SysWOW64\taskhost.exe']]
+          </Suppress>
+        </Query>
+        <Query Id="3" Path="Security">
+          <!-- 4657 seulement pour valeur créée / modifiée / supprimée (agent et WEC-01 q13) -->
+          <Select Path="Security">
+            *[System[(
+              EventID=4657
+            )]]
+          </Select>
+          <Suppress Path="Security">
+            *[System[EventID=4657]] and
+            *[EventData[Data[@Name='OperationType']!='%%1904' and
+                        Data[@Name='OperationType']!='%%1905' and
+                        Data[@Name='OperationType']!='%%1906']]
+          </Suppress>
+        </Query>
+      </QueryList>
+
+  windows_event_log/setup:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Setup">
+          <Select Path="Setup">
+            *[System[(
+              EventID=2 or EventID=13 or EventID=1009
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/system:
+    # WEC : fusion Winlogbeat + WEC-01 q12 / WEC-02 q0,5,17,23,24,26,28
+    start_at: end
+    storage: file_storage/bookmarks          # critique : curseur de lecture persistant
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="System">
+          <Select Path="System">
+            *[System[Provider[@Name='Service Control Manager'] and (
+              EventID=7022 or EventID=7023 or EventID=7024 or EventID=7026 or
+              EventID=7031 or EventID=7032 or EventID=7034 or EventID=7040 or
+              EventID=7045
+            )]]
+          </Select>
+          <Select Path="System">
+            *[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and Level=3 and (
+              EventID=219
+            )]]
+          </Select>
+          <Select Path="System">
+            *[System[Provider[@Name='Microsoft-Windows-Eventlog']]]
+          </Select>
+          <Select Path="System">
+            *[System[Provider[@Name='Microsoft-Windows-Kernel-General'] and (
+              EventID=12 or EventID=13
+            )]]
+          </Select>
+          <Select Path="System">
+            *[System[(
+              EventID=16962 or EventID=16965 or EventID=16968 or EventID=16969
+            )]]
+          </Select>
+          <!-- Winlogbeat (agent actuel), sans 4621 (journal Security) ; couvre aussi GroupPolicy et USER32 de WEC -->
+          <Select Path="System">
+            *[System[(
+              EventID=41 or EventID=104 or EventID=1001 or EventID=1074 or
+              EventID=1085 or EventID=1125 or EventID=1126 or EventID=1127 or
+              EventID=1129 or EventID=6008 or
+              (EventID &gt;= 7022 and EventID &lt;= 7024) or
+              EventID=7045
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/windows_powershell:
+    channel: Windows PowerShell
+    start_at: end
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark) : à la relance, reprise au
+    #   dernier événement lu au lieu de la fin du journal (perte au plantage, 8.11)
+    storage: file_storage/bookmarks
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/program_inventory:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    # CORRIGÉ : « Program-Inventor » (capture) -> Program-Inventory, nom réel du journal
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Application-Experience/Program-Inventory">
+          <Select Path="Microsoft-Windows-Application-Experience/Program-Inventory">
+            *[System[(
+              EventID=800 or
+              (EventID &gt;= 903 and EventID &lt;= 908)
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/auth_policy_dc:
+    channel: Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/protected_user_dc:
+    channel: Microsoft-Windows-Authentication/ProtectedUserFailures-DomainController
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/bits:
+    channel: Microsoft-Windows-Bits-Client/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/capi2:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    # CORRIGÉ : les EventID 3001-3004, 3010, 3023 (copiés de codeintegrity) n'existent pas dans CAPI2.
+    #   11 = échec de construction de chaîne de certificats, 70 = accès à une clé privée,
+    #   90 = objets X509 consultés lors de la construction de chaîne. CAPI2/Operational est désactivé par
+    #   défaut : l'activer par GPO ou « wevtutil sl Microsoft-Windows-CAPI2/Operational /e:true ».
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-CAPI2/Operational">
+          <Select Path="Microsoft-Windows-CAPI2/Operational">
+            *[System[(
+              EventID=11 or EventID=70 or EventID=90
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/codeintegrity:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-CodeIntegrity/Operational">
+          <Select Path="Microsoft-Windows-CodeIntegrity/Operational">
+            *[System[(
+              (EventID &gt;= 3001 and EventID &lt;= 3004) or
+              EventID=3010 or EventID=3023
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/dhcp:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Dhcp-Client/Operational">
+          <Select Path="Microsoft-Windows-Dhcp-Client/Operational">
+            *[System[(
+              EventID=50013
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/driverframework:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-DriverFrameworks-UserMode/Operational">
+          <Select Path="Microsoft-Windows-DriverFrameworks-UserMode/Operational">
+            *[System[(
+              EventID=2004
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/forwarding:
+    channel: Microsoft-Windows-Forwarding/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/kernel_pnp:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Kernel-PnP/Configuration">
+          <Select Path="Microsoft-Windows-Kernel-PnP/Configuration">
+            *[System[(
+              EventID=400 or EventID=410
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/lsa:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-LSA/Operational">
+          <Select Path="Microsoft-Windows-LSA/Operational">
+            *[System[(
+              EventID=300
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/networkprofile:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational">
+          <Select Path="Microsoft-Windows-NetworkProfile/Operational">
+            *[System[(
+              EventID=10000 or EventID=10001
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/ntlm:
+    channel: Microsoft-Windows-NTLM/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/powershell_operational:
+    channel: Microsoft-Windows-PowerShell/Operational
+    start_at: end
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark) : à la relance, reprise au
+    #   dernier événement lu au lieu de la fin du journal (perte au plantage, 8.11)
+    storage: file_storage/bookmarks
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/dsc:
+    channel: Microsoft-Windows-PowerShell-DesiredStateConfiguration-FileDownloadManager/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/smbserver_audit:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-SMBServer/Audit">
+          <Select Path="Microsoft-Windows-SMBServer/Audit">
+            *[System[(
+              EventID=3000
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/smartcard:
+    channel: Microsoft-Windows-SmartCard-Audit/Authentication
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/smbclient_operational:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    # CORRIGÉ : espace retiré en tête du chemin SMBClient/Operational (journal introuvable sinon)
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-SMBClient/Operational">
+          <Select Path="Microsoft-Windows-SMBClient/Operational">
+            *[System[(
+              EventID=30622 or EventID=30624
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/smbclient_security:
+    channel: Microsoft-Windows-SMBClient/Security
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/smbserver_security:
+    channel: Microsoft-Windows-SMBServer/Security
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/taskscheduler:
+    # WEC : WEC-01 q5
+    start_at: end
+    storage: file_storage/bookmarks          # critique : curseur de lecture persistant
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-TaskScheduler/Operational">
+          <Select Path="Microsoft-Windows-TaskScheduler/Operational">
+            *[System[Provider[@Name='Microsoft-Windows-TaskScheduler'] and (
+              EventID=102 or EventID=106 or EventID=129 or EventID=141 or
+              EventID=142 or EventID=200 or EventID=201
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/ts_remote:
+    channel: Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark), envoi synchrone (logs/critiques)
+    storage: file_storage/bookmarks
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/tpm:
+    # CORRIGÉ : Microsoft-Windows-TPM-WMI est un fournisseur (pas un journal) qui écrit dans System :
+    #   on lit System filtré sur ce fournisseur.
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="System">
+          <Select Path="System">
+            *[System[Provider[@Name='Microsoft-Windows-TPM-WMI']]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/windowsupdate:
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-WindowsUpdateClient/Operational">
+          <Select Path="Microsoft-Windows-WindowsUpdateClient/Operational">
+            *[System[(
+              EventID=19 or EventID=20 or EventID=24 or EventID=25 or
+              EventID=31 or EventID=34 or EventID=35
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/wmi:
+    channel: Microsoft-Windows-WMI-Activity/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/firewall:
+    channel: Microsoft-Windows-Windows Firewall With Advanced Security/Firewall
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/printservice:
+    channel: Microsoft-Windows-PrintService/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/defender:
+    # 2026-12-18 : journal CRITIQUE -> curseur de lecture persistant (bookmark), envoi synchrone (logs/critiques)
+    storage: file_storage/bookmarks
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }   # résolution des SID depuis le poste
+    # met en pause la lecture Windows si la file d'envoi (sending_queue) est pleine
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-Windows Defender/Operational">
+          <Select Path="Microsoft-Windows-Windows Defender/Operational">
+            *[System[(
+              EventID=5001 or EventID=5010 or EventID=5012
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/application:
+    # WEC : WEC-01 q14,21,22 / WEC-02 q11
+    # NOUVEAU : aucun récepteur Application aujourd'hui
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Application">
+          <Select Path="Application">
+            *[System[Provider[@Name='MsiInstaller'] and (
+              EventID=1022 or EventID=1033
+            )]]
+          </Select>
+          <Select Path="Application">
+            *[System[Provider[@Name='Application Error' or @Name='Application Hang'] and Level=2 and (
+              EventID=1000 or EventID=1002
+            )]]
+          </Select>
+          <Select Path="Application">
+            *[System[Provider[@Name='Windows Error Reporting'] and Level=4 and (
+              EventID=1001
+            )]]
+          </Select>
+          <Select Path="Application">
+            *[System[Provider[@Name='Audit-CVE'] and (
+              EventID=1
+            )]]
+          </Select>
+          <Select Path="Application">
+            *[System[Provider[@Name='Microsoft-Windows-User Profiles Service'] and (
+              EventID=1511 or EventID=1518
+            )]]
+          </Select>
+          <Select Path="Application">
+            *[System[Provider[@Name='Duo Security']]]
+          </Select>
+        </Query>
+      </QueryList>
+
+  windows_event_log/ts_lsm:
+    # WEC : WEC-01 q26
+    # NOUVEAU : ouvertures / fermetures de session RDP (21, 23, 24, 25…)
+    channel: Microsoft-Windows-TerminalServices-LocalSessionManager/Operational
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+
+  windows_event_log/rdpclient:
+    # WEC : WEC-01 q24
+    # NOUVEAU : connexions RDP sortantes
+    start_at: end
+    event_data_format: map
+    max_reads: 100
+    poll_interval: 15s
+    resolve_sids: { enabled: true, cache_size: 2000, cache_ttl: 15m }
+    retry_on_failure: { enabled: true, initial_interval: 5s, max_interval: 60s, max_elapsed_time: 0 }
+    include_log_record_original: true
+    ignore_channel_errors: true
+    query: |
+      <QueryList>
+        <Query Id="0" Path="Microsoft-Windows-TerminalServices-RDPClient/Operational">
+          <Select Path="Microsoft-Windows-TerminalServices-RDPClient/Operational">
+            *[System[(
+              EventID=1024
+            )]]
+          </Select>
+        </Query>
+      </QueryList>
+
+processors:
+  # 2026-12-13 : ressource des métriques de flux (connecteur count/flow) : dataset otelflow (dashboard Grafana
+  #   « Chaîne Windows : agent → Splunk »), envoyées à la gateway par l'exportateur des logs
+  transform/flow:
+    error_mode: ignore
+    metric_statements:
+      - context: resource
+        statements:
+          - set(attributes["data_stream.dataset"], "otelflow")
+          - delete_key(attributes, "tags")
+  # 2026-12-04 : processeur « attributes » supprimé. Ses valeurs sont fixes pour le poste : elles décrivent
+  #   l'émetteur, pas l'événement. tags et environment sont passés dans resource/agent (une fois
+  #   par lot au lieu d'une fois par événement) ; host.name et agent.type y étaient déjà (doublons retirés).
+  #   Dans Elasticsearch (relais) : resource.attributes.tags… au lieu de attributes.tags…
+
+
+  # 2026-12-18 : processeur attributes/elasticsearch RETIRÉ (data_stream.*, event.dataset) : la destination
+  #   Elasticsearch est décidée par Logstash (pool1-gw_kafka_in), plus par l'agent ni par la gateway.
+
+  # Émetteur (attributs de RESSOURCE, communs à tous les événements du poste) : identité du poste et de l'agent,
+  #   classification. La gateway lit host.name et agent.* ici.
+  resource/agent:
+    attributes:
+      - { key: host.name,       value: "${env:COMPUTERNAME}",               action: upsert }
+      - { key: agent.type,      value: otelcol-contrib,                      action: upsert }
+      - { key: agent.name,      value: "${env:COMPUTERNAME}",               action: upsert }
+      # 2026-12-18 : agent.id propre au poste = host.id (MachineGuid, posé par resource_detection) ; avant : valeur fixe
+      - { key: agent.id,        from_attribute: host.id,                     action: upsert }
+      - { key: agent.version,   value: 0.167.0,                              action: upsert }
+      - { key: tags,            value: "GDPR,GDPR_DP0",                      action: insert }   # ⚠ « DP0 » (zéro) ou « DPO » (lettre) ?
+      - { key: environment,     value: "DEV",                                action: insert }
+      # 2026-12-18 : localisation (collecte multi-régions). Valeurs par variables d'environnement du poste (GPO / MSI) :
+      #   OTEL_REGION (code région, ex. eu-west), OTEL_COUNTRY (code pays ISO, ex. FR) ; lab par défaut : lab / FR.
+      - { key: host.region,     value: "${env:OTEL_REGION:-lab}",            action: upsert }
+      - { key: host.country,    value: "${env:OTEL_COUNTRY:-FR}",            action: upsert }
+      - { key: agent.region,    value: "${env:OTEL_REGION:-lab}",            action: upsert }
+
+  # 2026-12-18 : processeur batch RETIRÉ : il confirmait la réception avant l'envoi (bookmark avancé, lot perdu au
+  #   plantage). Les lots sont faits dans la file de l'exportateur otlp_http/gw_a (sending_queue.batch).
+
+  # 2026-12-18 (captures) : limite mémoire stricte pour ne jamais impacter le poste
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 384                # plafond dur pour tout le processus otelcol
+    spike_limit_mib: 64           # rejet temporaire (backpressure) dès 320 Mio (384 - 64)
+
+  # 2026-12-18 (captures) : détection de l'OS et du nom DNS/NetBIOS du poste. Placé AVANT resource/agent, qui
+  #   impose ensuite host.name = COMPUTERNAME (même nom qu'avant : event_uid et host Splunk inchangés).
+  resource_detection:            # nom actuel (« resourcedetection » : ancien nom, déprécié en 0.166)
+    detectors: [system, env]
+    # 2026-12-18 : host.id = identifiant unique de la machine (MachineGuid sous Windows) : distingue deux postes de
+    #   même nom (plusieurs régions) ; repris dans agent.id par resource/agent
+    system:
+      resource_attributes:
+        host.id: { enabled: true }
+
+  filter/security:
+    error_mode: ignore
+
+    logs:
+      log_record:
+
+        # 2026-12-11 : règles réécrites sur le body (champs décodés par le récepteur) au lieu du XML
+        #   (attributes["log.record.original"]). Test windows/agent-test/filter-compare : les règles XML
+        #   - 4 et 5 ne supprimaient JAMAIS rien : Windows écrit <Data Name='TargetUserName'> (guillemets simples) ;
+        #   - 2 supprimait aussi un 4688 dont seule la LIGNE DE COMMANDE cite brkrprcs64.exe, et laissait passer
+        #     le chemin en majuscules ; un <EventID Qualifiers='0'> ou l'absence de XML les rendaient inopérantes.
+        #   Sur le body : 10 cas pièges sur 10 corrects, coût CPU négligeable (XML : +5,5 µs par événement).
+        #   « \\z » = fin du texte (« $$ » serait réduit à « $ » par le collecteur).
+
+        # 2 - DROP 4688 + SYMANTEC : nom du NOUVEAU processus, fin du chemin, sans distinction de casse.
+        #   Reste ici : le chemin contient le numéro de version de Symantec, une requête Windows ne compare
+        #   que des valeurs exactes (ni regex, ni « contient »).
+        - body["event_id"]["id"] == 4688 and IsMatch(body["event_data"]["NewProcessName"], "(?i)\\\\brkrprcs64\\.exe$")
+
+        # 3 - DROP 4648 + TASKHOST : déplacée le 2026-12-04 dans la requête du récepteur windows_event_log/security
+        #   (<Suppress> sur ProcessName).
+
+        # 4 - DROP 4624 MACHINE ACCOUNT : TargetUserName finit par $ (impossible dans une requête Windows).
+        - body["event_id"]["id"] == 4624 and IsMatch(body["event_data"]["TargetUserName"], "\\$\\z")
+
+        # 5 - DROP 4799 MACHINE ACCOUNT
+        - body["event_id"]["id"] == 4799 and IsMatch(body["event_data"]["TargetUserName"], "\\$\\z")
+
+        # 6 - EVENT 4657 : déplacée le 2026-12-04 dans la requête du récepteur windows_event_log/security
+        #   (<Suppress> sur OperationType) : l'événement n'est plus lu ni rendu par l'agent.
+
+  # CORRIGÉ : filter/usbhub3 désactivé avec son récepteur. Sa 1re règle supprime tout ce qui n'est pas l'EventID 43 :
+  #   s'il est réactivé, il ne doit être que dans le pipeline du récepteur usbhub3, jamais dans un pipeline commun.
+  # filter/usbhub3:
+  #   error_mode: ignore
+  #   logs:
+  #     log_record:
+  #       - not (
+  #           IsMatch(attributes["log.record.original"], "<EventID>43</EventID>")
+  #         )
+  #       - IsMatch(attributes["log.record.original"], "<EventID>43</EventID>")
+  #         and
+  #         not(
+  #           IsMatch(attributes["log.record.original"], "USB Mass Storage Device")
+  #         )
+
+  # 2026-12-07 : transform/snr de retour sur l'AGENT (la gateway ne fait plus que relayer, otel-gateway/gateway.yaml).
+  #   Ligne au format Snare MSWinEventLog (15 champs séparés par des tabulations) + host.name, log.channel, event.code,
+  #   event.provider, event.record_id, event.keywords. Lit le body décodé par le récepteur (pas le XML brut).
+  #   Seulement pour les événements Windows (conditions). Valeurs de secours en cascade : chaque « set … where X == nil »
+  #   ne s'applique que si les précédents n'ont rien trouvé ; cache = mémoire de travail, non exportée.
+  # 2026-12-18 : transform/snr remplacé par transform/snare (captures d'écran). Ligne Snare (15 champs, tabulation) :
+  #   1 poste, 2 MSWinEventLog, 3 criticité, 4 journal, 5 n° d'enregistrement, 6 date, 7 EventID, 8 source,
+  #   9 DOMAINE\utilisateur (TargetUserName, sinon SubjectUserName), 10 N/A, 11 type d'événement (keywords),
+  #   12 ordinateur, 13 catégorie (tâche), 14 (vide), 15 message. Valeur absente : « - ».
+  transform/snare:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - IsMap(body) and body["channel"] != nil and body["event_id"] != nil
+        statements:
+          # Dates dans cache
+          - set(cache["date2"], FormatTime(time, "%a %b %e %H:%M:%S %Y")) where time_unix_nano > 0
+          - set(cache["date2"], FormatTime(observed_time, "%a %b %e %H:%M:%S %Y")) where cache["date2"] == nil
+          - set(cache["date2"], FormatTime(Time(body["system_time"], "%Y-%m-%dT%H:%M:%S.%fZ"), "%a %b %d %H:%M:%S %Y")) where IsMap(body) and IsString(body["system_time"])
+
+          # message : texte rendu, sinon message brut ; tabulations et retours à la ligne -> une espace
+          - set(cache["message"], body["rendering_info"]["message"]) where IsString(body["rendering_info"]["message"])
+          - set(cache["message"], body["message"]) where cache["message"] == nil and IsString(body["message"])
+          - replace_pattern(cache["message"], "[\\r\\n\\t]+", " ") where cache["message"] != nil
+
+          # Extraction et valeurs par défaut dans cache
+          - set(cache["computer"], body["computer"])
+          - set(cache["computer"], "-") where cache["computer"] == nil
+          - set(cache["channel"], body["channel"]) where body["channel"] != nil
+          - set(cache["channel"], "-") where cache["channel"] == nil
+          - set(cache["recordid"], String(body["record_id"])) where body["record_id"] != nil
+          - set(cache["recordid"], "-") where cache["recordid"] == nil
+          - set(cache["eventid"], String(body["event_id"]["id"])) where body["event_id"]["id"] != nil
+          - set(cache["eventid"], "-") where cache["eventid"] == nil
+          - set(cache["provider"], body["provider"]["name"]) where body["provider"]["name"] != nil
+          - set(cache["provider"], "-") where cache["provider"] == nil
+
+          # 1. Priorité à rendering_info.keywords (premier élément si liste, sinon valeur directe), puis keywords
+          - set(cache["keywords"], body["rendering_info"]["keywords"][0]) where IsList(body["rendering_info"]["keywords"]) and Len(body["rendering_info"]["keywords"]) > 0
+          - set(cache["keywords"], body["rendering_info"]["keywords"]) where IsString(body["rendering_info"]["keywords"])
+          - set(cache["keywords"], body["keywords"][0]) where cache["keywords"] == nil and IsList(body["keywords"]) and Len(body["keywords"]) > 0
+          - set(cache["keywords"], body["keywords"]) where cache["keywords"] == nil and IsString(body["keywords"])
+          - set(cache["keywords"], "-") where cache["keywords"] == nil
+
+          # 1. Priorité au texte rendu de la tâche (ex : « Logon ») ; nom de tâche du récepteur parfois faux : 9.23
+          - set(cache["task"], body["rendering_info"]["task"]) where IsMap(body["rendering_info"]) and IsString(body["rendering_info"]["task"]) and body["rendering_info"]["task"] != ""
+          - set(cache["task"], String(body["task"])) where cache["task"] == nil and body["task"] != nil and String(body["task"]) != "" and String(body["task"]) != "0"
+          - set(cache["task"], "-") where cache["task"] == nil
+
+          # Utilisateur : 1. couple Target (utilisateur cible)
+          - set(cache["domain"], body["event_data"]["TargetDomainName"]) where IsMap(body) and IsMap(body["event_data"]) and IsString(body["event_data"]["TargetUserName"]) 
+            and body["event_data"]["TargetUserName"] != "-" and body["event_data"]["TargetUserName"] != ""
+          - set(cache["user"], body["event_data"]["TargetUserName"]) where IsMap(body) and IsMap(body["event_data"]) and IsString(body["event_data"]["TargetUserName"]) 
+            and body["event_data"]["TargetUserName"] != "-" and body["event_data"]["TargetUserName"] != ""
+          # 2. Repli sur le couple Subject (utilisateur émetteur) UNIQUEMENT si cache["user"] est encore vide
+          - set(cache["domain"], body["event_data"]["SubjectDomainName"]) where cache["user"] == nil and IsMap(body) and IsMap(body["event_data"]) 
+            and IsString(body["event_data"]["SubjectUserName"]) and body["event_data"]["SubjectUserName"] != "-" and body["event_data"]["SubjectUserName"] != ""
+          - set(cache["user"], body["event_data"]["SubjectUserName"]) where cache["user"] == nil and IsMap(body) and IsMap(body["event_data"]) 
+            and IsString(body["event_data"]["SubjectUserName"]) and body["event_data"]["SubjectUserName"] != "-" and body["event_data"]["SubjectUserName"] != ""
+          # 3. Valeur par défaut « - » si aucun utilisateur valide n'a été trouvé
+          - set(cache["domain"], "-") where cache["domain"] == nil or cache["domain"] == ""
+          - set(cache["user"], "-") where cache["user"] == nil or cache["user"] == ""
+
+          # 4. Écriture finale dans body
+          - set(body["user.domain"], cache["domain"])
+          - set(body["user.name"], cache["user"])
+          - set(attributes["date2"], cache["date2"])
+          - set(body["keywords"], cache["keywords"]) where cache["keywords"] != nil
+          # 2026-12-18 : message complet (texte rendu en priorité), sans retours à la ligne ni tabulations, dans le body
+          #   (fait jusqu'ici par la gateway ; le body.message du récepteur est coupé pour Security)
+          - set(body["message"], cache["message"]) where cache["message"] != nil and cache["message"] != ""
+
+          # Champs de l'événement en attributs (lus par la gateway : event_uid, comptage par journal, Splunk)
+          - set(attributes["host.name"],       cache["computer"])
+          - set(attributes["event.channel"],     cache["channel"])
+          - set(attributes["event.code"],      cache["eventid"])
+          - set(attributes["event.provider"],  cache["provider"])
+          - set(attributes["event.record_id"], cache["recordid"])
+          - set(attributes["event.keywords"],  cache["keywords"])
+
+          # Empreinte de l'événement event.fingerprint (même formule que la gateway, 3.6 ; event_fingerprint avant le 18/12)
+          - set(attributes["event.fingerprint"], SHA256(Concat(["|[attributes][event.record_id]|", String(cache["recordid"]), "|[attributes][log.channel]|", String(cache["channel"]), "|[body][structured][system_time]|", String(body["system_time"]), "|[resource][attributes][host.name]|", String(resource.attributes["host.name"]), "|"], ""))) where cache["recordid"] != "-" and cache["channel"] != "-" and IsMap(body) and body["system_time"] != nil and resource.attributes["host.name"] != nil
+
+          # Écriture unique dans attributes["snr"] pour le transport OTLP vers la gateway
+          - set(attributes["snr"], Concat([String(cache["computer"]), "MSWinEventLog", "1", String(cache["channel"]), String(cache["recordid"]), String(cache["date2"]), String(cache["eventid"]), String(cache["provider"]), Concat([String(cache["domain"]), "\\", String(cache["user"])], ""), "N/A", String(cache["keywords"]), String(cache["computer"]), String(cache["task"]), "", cache["message"]], "\t"))
+
+  # 2026-12-04 : transform/clean_message supprimé (le message est nettoyé dans transform/snr, avant la ligne snr).
+
+
+# ============================================================================================================
+# À PARTIR D'ICI : NON VISIBLE SUR LES CAPTURES. Exporters, extensions et télémétrie de l'agent du lab.
+# 2026-12-07 : une seule gateway (architecture retenue) ; la gateway B (Logstash HTTP) est abandonnée :
+#   otlp_http/gw_a -> otel-gateway:4318 (HTTPS) -> Kafka (windows-eventlog) -> Logstash -> logs-windowseventlogreceiver_gw_kafka.otel-default
+# TLS côté serveur (CA du lab) + jeton bearer (C:\otelcol-contrib\gw.token), aucun certificat client.
+# filter/usbhub3 reste désactivé (sa 1re règle viderait un pipeline commun).
+# ============================================================================================================
+# 2026-12-13 : événements ENVOYÉS à la gateway, par journal (event.channel, posé par transform/snare) ; les événements
+#   LUS par journal viennent de la télémétrie interne (otelcol_receiver_accepted_log_records par récepteur).
+connectors:
+  count/flow:
+    logs:
+      otelflow.agent.sent_log_records:
+        description: Événements transmis à l'exportateur vers la gateway, par journal
+        attributes:
+          - key: event.channel            # 2026-12-18 : log.channel renommé event.channel
+            default_value: inconnu
+
+extensions:
+  # 2026-12-18 (captures) : persistance du curseur de lecture Windows (bookmarks) des 7 journaux critiques, SEULE
+  #   écriture disque de l'agent (la file d'envoi est en mémoire). Remplace file_storage/agent. Captures : D:\otel165\data\queue.
+  file_storage/bookmarks:
+    directory: C:\otelcol-contrib\data\queue
+    create_directory: true
+    compaction:
+      on_start: true
+      on_rebound: true            # indispensable sur les portables qui redémarrent rarement
+      directory: C:\otelcol-contrib\data\queue\compaction
+  bearertokenauth/gw:
+    scheme: Bearer
+    filename: C:\otelcol-contrib\gw.token
+
+exporters:
+  # 2026-12-18 : exportateur debug RETIRÉ (agent-gw.log atteignait 803 Mo). Pour inspecter de nouveau les événements,
+  #   le remettre ici et dans les pipelines logs :
+  #   debug: { verbosity: detailed, sampling_initial: 20, sampling_thereafter: 100 }
+  # 2026-12-11 : OTLP HTTP au lieu de gRPC. En gRPC, la gateway refuse tout message de plus de 4 Mio (ResourceExhausted,
+  #   erreur permanente : le lot entier est abandonné sans nouvel essai) ; un lot de ~60 événements 4104 (ScriptBlockText)
+  #   suffisait à perdre aussi les autres événements du lot. En HTTP, la limite côté gateway est max_request_body_size.
+  otlp_http/gw_a:
+    endpoint: https://192.168.139.138:4318          # le chemin /v1/logs est ajouté par l'exportateur
+    tls: &tls
+      ca_file: C:\otelcol-contrib\ca.crt
+      server_name_override: otel-gateway.orb.local
+    auth: { authenticator: bearertokenauth/gw }
+    compression: zstd
+    # 2026-12-18 : UN SEUL exportateur pour tous les journaux. File en RAM uniquement (aucune écriture disque),
+    #   plafonnée à 100 Mio (données en attente, non compressées), lots de 500 à 1 000 événements faits DANS la file.
+    #   wait_for_result : chaque récepteur attend que SON lot soit confirmé par la gateway (après écriture dans Kafka)
+    #   avant de lire la suite -> le bookmark n'avance qu'une fois l'envoi fait : rien n'est perdu au plantage
+    #   (reprise au bookmark, doublons possibles). Les lectures de plusieurs récepteurs sont regroupées dans un même
+    #   envoi HTTP. File pleine ou gateway en panne : lecture en pause (retry_on_failure des récepteurs), les événements
+    #   restent dans le journal Windows (à agrandir par GPO).
+    sending_queue:
+      enabled: true
+      wait_for_result: true
+      block_on_overflow: true      # file pleine : le récepteur attend une place (reprise immédiate) au lieu d'un refus
+      sizer: bytes
+      queue_size: 104857600        # 100 Mio
+      num_consumers: 4
+      batch:
+        flush_timeout: 1s          # envoi au plus tard 1 s après le premier événement en attente
+        min_size: 500
+        max_size: 1000
+        sizer: items
+    retry_on_failure: { enabled: true, max_elapsed_time: 0 }
+
+service:
+  extensions: [file_storage/bookmarks, bearertokenauth/gw]
+  pipelines:
+    logs/security:
+      receivers: [windows_event_log/security]
+      processors: [memory_limiter, resource_detection, filter/security, resource/agent, transform/snare]   # lots : file de l'exportateur
+      exporters: [otlp_http/gw_a, count/flow]
+    # logs/usbhub3 : désactivé (voir windows_event_log/usbhub3)
+    logs/autres:
+      receivers:
+        - windows_event_log/system   # critique (bookmark)
+        - windows_event_log/windows_powershell   # critique (bookmark)
+        - windows_event_log/powershell_operational   # critique (bookmark)
+        - windows_event_log/taskscheduler   # critique (bookmark)
+        - windows_event_log/ts_remote   # critique (bookmark)
+        - windows_event_log/defender   # critique (bookmark)
+        - windows_event_log/setup
+        - windows_event_log/program_inventory
+        - windows_event_log/auth_policy_dc
+        - windows_event_log/protected_user_dc
+        - windows_event_log/bits
+        - windows_event_log/capi2
+        - windows_event_log/codeintegrity
+        - windows_event_log/dhcp
+        - windows_event_log/driverframework
+        - windows_event_log/forwarding
+        - windows_event_log/kernel_pnp
+        - windows_event_log/lsa
+        - windows_event_log/networkprofile
+        - windows_event_log/ntlm
+        - windows_event_log/dsc
+        - windows_event_log/smbserver_audit
+        - windows_event_log/smartcard
+        - windows_event_log/smbclient_operational
+        - windows_event_log/smbclient_security
+        - windows_event_log/smbserver_security
+        - windows_event_log/tpm
+        - windows_event_log/windowsupdate
+        - windows_event_log/wmi
+        - windows_event_log/firewall
+        - windows_event_log/printservice
+        - windows_event_log/application
+        - windows_event_log/ts_lsm
+        - windows_event_log/rdpclient
+      processors: [memory_limiter, resource_detection, resource/agent, transform/snare]   # lots : file de l'exportateur
+      exporters: [otlp_http/gw_a, count/flow]
+    # 2026-12-13 : comptage du flux (connecteur count/flow) -> gateway (/v1/metrics) -> Elasticsearch (otelflow)
+    metrics/flow:
+      receivers: [count/flow]
+      processors: [transform/flow]
+      exporters: [otlp_http/gw_a]
+    # 2026-12-18 (captures) : télémétrie interne de l'agent (récepteur local 4319) -> gateway -> Elasticsearch
+    metrics/internal:
+      receivers: [otlp/internal]
+      processors: [memory_limiter]
+      exporters: [otlp_http/gw_a]
+  telemetry:
+    # 2026-12-13 : télémétrie interne envoyée à Elasticsearch par les gateways (intégration Kibana « OpenTelemetry
+    #   Collector Internal Telemetry », dataset collectortelemetry) : événements lus, envoyés, en échec, file, mémoire.
+    resource:
+      attributes:
+        - { name: data_stream.dataset, value: collectortelemetry }
+        - { name: host.name, value: "${env:COMPUTERNAME}" }
+        - { name: service.instance.id, value: "${env:COMPUTERNAME}" }
+    logs:
+      level: info
+    metrics:
+      level: normal          # 2026-12-13 : basic -> normal (taille de la file d'envoi, détail par composant)
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8899
+        # 2026-12-18 (captures) : vers le récepteur local otlp/internal (127.0.0.1:4319) ; la gateway la reçoit par
+        #   l'exportateur des logs (TLS + jeton), pipeline metrics/internal
+        - periodic:
+            interval: 60000
+            exporter:
+              otlp:
+                protocol: http/protobuf
+                endpoint: http://127.0.0.1:4319
+```
+
+### 7.21 Rejeu des filtres sur le poste — `windows/agent-test/replay-queries-admin.ps1`
+
+```powershell
+# Rejoue avec Get-WinEvent -FilterXml les requêtes des récepteurs windows_event_log d'une variante de l'agent
+# (C:\elk\<variante>-queries.json, généré sur le Mac) : la requête est-elle acceptée par Windows ? trouve-t-elle des événements ?
+# Pour Security, la 1re requête de l'agent est aussi rejouée Query par Query (Suppress compris).
+# À lancer dans un PowerShell « Exécuter en tant qu'administrateur » (Security, CAPI2, SMB ne sont pas lisibles sinon) :
+#
+#   powershell -ExecutionPolicy Bypass -File C:\elk\replay-queries-admin.ps1 -Json C:\elk\fusion-queries.json
+#
+# Résultat affiché et écrit dans C:\elk\replay-queries-report.txt
+param([string]$Json = 'C:\elk\fusion-queries.json')
+$ErrorActionPreference = 'Continue'
+$qs = Get-Content $Json -Raw -Encoding UTF8 | ConvertFrom-Json
+$out = New-Object System.Collections.Generic.List[string]
+$out.Add("variante : $Json  ($(Get-Date -Format s))")
+function Test-Q($name, [xml]$x) {
+  try {
+    $e = @(Get-WinEvent -FilterXml $x -MaxEvents 200 -ErrorAction Stop)
+    $ids = ($e | Group-Object Id | Sort-Object Count -Descending | Select-Object -First 8 | ForEach-Object { "$($_.Name)x$($_.Count)" }) -join ' '
+    "{0,-30} OK      {1,3} evt (sur 200 max) : {2}" -f $name, $e.Count, $ids
+  } catch {
+    $m = $_.Exception.Message
+    if ($m -match 'No events were found') { "{0,-30} OK      aucun événement correspondant" -f $name }
+    else { "{0,-30} ERREUR  {1}" -f $name, $m }
+  }
+}
+foreach ($q in $qs) {
+  $x = [xml]$q.q
+  $out.Add((Test-Q $q.r $x))
+  # requêtes à plusieurs <Query> (security) : chacune séparément
+  $sub = @($x.QueryList.Query)
+  if ($sub.Count -gt 1) {
+    foreach ($s in $sub) {
+      $one = [xml]"<QueryList>$($s.OuterXml)</QueryList>"
+      $out.Add((Test-Q ("  $($q.r) Query $($s.Id)") $one))
+    }
+  }
+}
+$out | Tee-Object -Variable shown | Out-Null
+$shown
+Set-Content C:\elk\replay-queries-report.txt $out -Encoding UTF8
+"(rapport : C:\elk\replay-queries-report.txt)"
+```
+
 ---
 
 ## 8. Tests et résultats
@@ -4472,7 +5906,7 @@ Avec `batch`, la gateway répondait 200 dès la mise en lot : tout ce qui était
 1. le processeur `batch` de l'agent garde en mémoire des événements déjà lus : perdus au plantage ;
 2. `start_at: end` **sans signet** : à la relance, le récepteur repart de la fin du journal et ne relit pas ce qui a été écrit pendant l'arrêt. La file sur disque (`sending_queue` + `file_storage`) ne protège que ce qui a déjà quitté le `batch`.
 
-**Correction préparée, non appliquée** (config candidate validée) : `storage: file_storage/agent` sur chaque récepteur (signet : à la relance, reprise au dernier événement lu), processeur `batch` retiré au profit de `sending_queue.batch` de l'exportateur (lot constitué dans la file persistée). Le test est à refaire après application.
+**Correction préparée, non appliquée** (config candidate validée) : `storage: file_storage/agent` sur chaque récepteur (signet : à la relance, reprise au dernier événement lu), processeur `batch` retiré au profit de `sending_queue.batch` de l'exportateur (lot constitué dans la file persistée). Le test est à refaire après application. **18/12 :** remplacé par bookmark + file en mémoire avec `wait_for_result` ; résultat en 8.13.
 
 ### 8.12 Chaîne complète jusqu'à Splunk (11/12)
 
@@ -4486,6 +5920,106 @@ Avec `batch`, la gateway répondait 200 dès la mise en lot : tout ce qui était
 | Premier passage | événements PowerShell 4104 absents de Splunk : HEC répondait 400 (9.21) ; corrigé, puis republiés depuis Elasticsearch |
 
 **Champs Snare après le passage aux vraies valeurs :** date, utilisateur et type de SID corrects (par exemple `SYSTEM` / `Well Known Group`, `elk` / `User`, `N/A` pour les événements d'audit Security). **Catégorie fausse** pour une partie des événements (un 4624 en « Process Creation », un 600 en « Engine Lifecycle » au lieu de « Provider Lifecycle ») : défaut du récepteur, 9.23.
+
+### 8.13 Fiabilité de l'agent et des gateways, 0.167 et passthrough (18/12, soir)
+
+Méthode côté agent : liste des événements écrits par Windows dans les 7 journaux critiques (journal, `RecordId`, EventID), comparée à Elasticsearch (`event.channel`, `event.record_id`) et à Splunk (`channel`, `record_id`). Les événements que les requêtes XPath écartent volontairement (System, Defender) sont retirés des attendus.
+
+| Test (agent) | Version | Attendus | ES / Splunk | Perdus | Doublons |
+|---|---|---|---|---|---|
+| Vraie coupure réseau de la VM (DHCP VMware bloqué, ~20 min), puis redémarrage de la VM | 0.166 | 573 | 498 / 498 | **75** (PowerShell, écrits au début de la coupure) | 0 |
+| HAProxy arrêté, agent relancé (application de la config) puis tué (`agent-outage-crash-admin.ps1`) | 0.166 | 656 | 480 / 480 | **176** (une lecture par journal à chacun des 2 arrêts) | 0 |
+| HAProxy arrêté, agent tué puis relancé | **0.167** | 696 | 628 / 628 | **61** (première lecture après le début de la panne) | 0 |
+
+Dans les trois cas, les événements écrits **après** la première lecture bloquée (dont les 160 de la rafale de test) sont tous arrivés : non lus, ils ont été relus après la relance. Ce qui est perdu, c'est la lecture que le récepteur tenait au moment de l'arrêt, son bookmark ayant déjà avancé (9.27). Sans arrêt de l'agent, la panne seule n'a rien coûté : la file s'est vidée au retour de la gateway (1,9 puis 9,3 Mo en attente pendant la coupure).
+
+| Test (gateways, `loadtest.py`, 2 × 22 884 événements) | Envoyés | Kafka / ES | Manquants | Doublons | Observations |
+|---|---|---|---|---|---|
+| Gateway 2 tuée (SIGKILL), file persistante, 0.167 | 45 768 | 45 768 / 45 768 | 0 | **0** | 3 requêtes redistribuées ; mode synchrone (11/12) : 523 à 1 020 doublons |
+| Kafka arrêté 90 s, file persistante, 0.167 | 45 768 | 45 768 dans ES | 0 | **0** | agents jamais bloqués (0 nouvel essai, réponse p50 0,59 s) ; files de 40 à 55 Mo par gateway, vidées au retour de Kafka |
+| Gateway 2 tuée, **HAProxy en passthrough** | 45 768 | 45 768 / 45 768 | 0 | **0** | 2 reconnexions de l'agent ; la gateway relancée ne reçoit rien (répartition par connexion) |
+
+Sur le test « Kafka arrêté », `loadtest.py` a d'abord affiché « PERTES » (13 836 absents de Kafka, 3 681 de l'index) : il compte une minute après la dernière progression, pendant que les files des gateways se vidaient encore (attente des nouveaux essais). Recompté quelques minutes plus tard : 45 768 / 45 768, 0 doublon.
+
+Pendant ces tests, Logstash (logstash-1) a planté (`OutOfMemoryError`, tas de 512 Mo, à partir de l'entrée Beats `pool1-winlog_in`) : rien de perdu, les événements attendaient dans Kafka et ont été lus après la relance.
+
+### 8.14 Test de charge et dimensionnement pour 65 000 postes (18/12)
+
+**Outils** (scripts du jour, hors dépôt) : générateur parallèle sur le Mac (vrais lots OTLP JSON marqués `loadtest.run`, plusieurs processus, connexions TLS persistantes vers HAProxy) ; test de connexions (K agents simulés, connexion TLS persistante chacun, un petit lot toutes les 10 s) ; CPU de chaque service mesuré par systemd (`CPUUsageNSec`), mémoire par `ps`. `replay.py` seul (un processus Python sur la machine des gateways) plafonnait à ~1 100 évts/s : il mesurait le client, pas les gateways.
+
+**Défaut trouvé et corrigé** (9.29) : l'exportateur `elasticsearch/telemetry` (comptage `count/flow`) bloquait les requêtes des agents.
+
+| Mesure | Avant correction | Après |
+|---|---|---|
+| Une connexion, lots réels, une gateway (sans HAProxy) | 487 évts/s, pauses de ~9 s | 14 240 évts/s, 0,07 s au plus |
+| 500 agents connectés, un lot toutes les 10 s | réponse p50 39 s, 323 délais dépassés | p50 1 ms, p99 14 ms, 0 erreur |
+| `replay.py` vers HAProxy (3 gateways) | 1 114 évts/s | 7 401 évts/s |
+
+**Résultats après correction (0.167, HAProxy en passthrough, 3 gateways à 2 cœurs) :**
+
+| Test | Résultat |
+|---|---|
+| 3 500 agents simultanés | 3 500 connexions ouvertes en 7 s, 24 966 requêtes, **0 erreur**, réponse p99 27 ms |
+| 10 000 agents simultanés | 9 917 ouvertes (83 échecs côté Mac : ~16 000 ports locaux vers une adresse, ports d'un test précédent encore en fermeture ; HAProxy et la machine des gateways n'ont rien refusé), 81 773 requêtes, **0 erreur**, p99 0,6 s |
+| Débit vers HAProxy, gros lots | 7 366 évts/s (client saturé), gateways à 1,6 cœur en tout |
+| Gateway tuée en pleine charge (après correction) | 45 768 / 45 768 dans Kafka et ES, 0 doublon |
+
+**Coûts mesurés :**
+
+| Élément | Coût |
+|---|---|
+| Gateway, par événement (gros lots : décodage JSON, `transform/raw`, file disque, Kafka) | ~0,15 ms de CPU (6 500 à 8 200 évts par s de CPU) |
+| Gateway, **par requête** (petit lot, TLS, HTTP, pipelines, comptage) | **~1,1 ms de CPU** |
+| Gateway, par connexion ouverte | ~11 à 30 Ko de mémoire |
+| HAProxy (passthrough), par requête | ~0,17 ms de CPU ; mémoire stable (5 à 10 Mo pour 10 000 connexions) ; poignées de main TLS faites par les gateways (p50 3 à 9 ms) |
+
+Le coût par requête domine pour des postes peu actifs : un agent qui envoie un petit lot par seconde coûte surtout en requêtes. Le nombre de requêtes dépend du délai d'envoi des lots de l'agent (`sending_queue.batch.flush_timeout`, 1 s aujourd'hui).
+
+**Dimensionnement, 65 000 postes** (hypothèses : pointe = 3 × la moyenne ; gateways à 4 vCPU chargées à 60 % ; N+1) :
+
+| Délai d'envoi de l'agent | Débit moyen par poste | Requêtes/s | **Gateways 4 vCPU** | HAProxy (cœurs) |
+|---|---|---|---|---|
+| 1 s (actuel) | 0,5 / 1 / 2 évts/s | 32 500 / 65 000 / 65 000 | 23 / 45 / 58 | 6 / 11 / 11 |
+| **5 s** | 0,5 / 1 / 2 évts/s | 13 000 | **14 / 20 / 33** | 2 |
+| 10 s | 0,5 / 1 / 2 évts/s | 6 500 | 11 / 17 / 30 | 1 |
+
+**Recommandation :** délai d'envoi de 5 s sur l'agent avec `batch.min_size` = `max_reads` (100), pour qu'une lecture pleine (rafale) parte tout de suite et que seuls les petits lots attendent ; alors, pour **1 évt/s par poste : ~20 gateways à 4 vCPU / 8 Go** et **2 HAProxy** (actif/passif, 4 vCPU, 4 Go, `maxconn 100000`). Le débit réel par poste est à mesurer sur un pilote de 50 à 100 postes (dashboard `otelflow`) ; contrôleurs de domaine et serveurs chargés à compter à part. Estimations prudentes : le générateur envoie du JSON (les agents : protobuf + zstd) ; mesures sur les cœurs ARM du lab. Kafka et Logstash sont à dimensionner à part (le Logstash du lab, 512 Mo, ne tiendrait pas).
+
+### 8.15 Variante fusion (WEC + Winlogbeat) sur win11-elk (24/12)
+
+**Application.**
+- La variante Winlogbeat a d'abord été appliquée pour servir de référence ; elle a démarré sans erreur.
+- La variante fusion a ensuite été appliquée le 24/12, avec lancement à 11 h 09 : 35 récepteurs, aucune erreur ni aucun avertissement au démarrage.
+- `otelcol-contrib validate` est passé sous Windows pour les trois variantes.
+
+**Filtres rejoués sur le poste** (`replay-queries-admin.ps1`, en administrateur) : les 35 sont acceptés par Windows.
+
+| Résultat | Récepteurs |
+|---|---|
+| Trouvent des événements (17) | security, system, setup, windows_powershell, powershell_operational, taskscheduler (dont 102, ajouté par WEC), wmi, firewall, bits, kernel_pnp, networkprofile, tpm, windowsupdate, **application** (1000, 1001, 1033), **ts_lsm** (21, 22, 23, 32, 34…) |
+| Filtre accepté, aucun événement sur la VM (18) | capi2 (journal désactivé), les 4 journaux SMB, lsa, ntlm, codeintegrity, dhcp, driverframework, forwarding, smartcard, program_inventory, printservice, defender, ts_remote, rdpclient, et les 2 journaux des contrôleurs de domaine |
+
+Requêtes Security rejouées une par une :
+- **requête 0** (liste principale) : 4624, 4634, 4672, 4798, 4688, 4799 ;
+- **requête 2** (4648 sans les taskhost) : OK ;
+- **requête 3** (4657) : aucun événement, car aucune clé de registre n'est auditée sur la VM.
+
+**Chaîne complète** : depuis le lancement de 11 h 09, 725 événements de WIN11-ELK sont arrivés dans Elasticsearch et 725 dans Splunk (index `windows_snare`), sans perte ni doublon :
+
+| Journal | Événements | EventID |
+|---|---|---|
+| Security | 659 | 4624, 4634, 4672, 4648, 4798, 4688, 4799 |
+| PowerShell/Operational | 32 | 4100, 40961, 40962, 53504 |
+| Windows PowerShell | 32 | 400, 403, 600 |
+| System | 2 | 7040 |
+
+**Observations.**
+- Les 107 événements 4648 viennent tous de `vmtoolsd.exe`, c'est-à-dire des commandes lancées sur la VM depuis le Mac (`winrun.sh`) : c'est du bruit propre au lab.
+- `event_data.ProcessName` est absent des documents 4648 dans Elasticsearch, alors qu'il est présent dans le XML d'origine (13).
+- System est bavard sur 7040 (« type de démarrage d'un service modifié ») : 191 des 200 derniers événements retenus par le filtre.
+- Le journal du pare-feu est pris en entier (2097, 2052, 2010…), comme le faisait Winlogbeat.
+
+**Pas encore testé** : les événements que la VM ne produit pas d'elle-même (4720, connexion RDP entrante et sortante, plantage d'application provoqué, `runas`, clé de registre auditée), et la variante WEC seule (13).
 
 ---
 
@@ -4677,6 +6211,53 @@ Depuis le 16/12, **tout le document est à plat** : attributs, ressource et cham
 Pendant les tests, Docker et `docker exec` se sont bloqués faute de mémoire. Libéré en arrêtant Grafana, fleet-server, kibana-agent, synthetics-agent et une application tierce. Splunk (3 Go, émulé) s'ajoute à la charge : surveiller la mémoire avant un test de charge.
 
 
+### 9.27 Agent : le bookmark avance avant la confirmation de l'envoi
+
+Le récepteur `windows_event_log` (0.166 et 0.167) avance le bookmark dès qu'il passe une lecture (jusqu'à `max_reads` événements) au pipeline, sans attendre le résultat de l'export, même avec `wait_for_result`. Tant que cette lecture est bloquée (gateway en panne), elle n'existe qu'en mémoire : si l'agent s'arrête (plantage, relance, redémarrage du poste), elle est perdue. Les lectures suivantes ne sont pas faites (le récepteur attend), donc pas perdues. Coût mesuré : au plus `max_reads` événements par journal critique et par arrêt pendant une panne (8.13). Aucune option de 0.167 ne le corrige (notes de version lues le 18/12).
+
+| Parade | Perte par arrêt pendant une panne | Coût |
+|---|---|---|
+| aucune (`max_reads: 100`) | ≤ 100 par journal critique | – |
+| `max_reads` plus petit sur les journaux critiques (ex. 20) | ≤ 20 par journal | débit maximal ~20 événements/s par journal (trop peu pour Security sur un serveur) |
+| file sur disque pour les journaux critiques | quasi nulle | écritures disque de tous les événements critiques |
+
+Pas d'option à la fois sans perte et sans écriture disque. Le journal Windows est le tampon pendant une panne : l'agrandir par GPO (Security 512 Mo à 1 Go) pour qu'il ne tourne pas.
+
+### 9.28 HAProxy en passthrough : répartition par connexion
+
+En mode tcp, HAProxy ne voit pas les requêtes HTTP : il répartit les connexions. Une connexion gardée ouverte (keep-alive) reste sur sa gateway ; une gateway relancée ne reçoit que les nouvelles connexions. Sur un parc de milliers d'agents, la charge se répartit ; sur le lab (un agent, un `replay.py`), elle peut rester déséquilibrée. Les nouveaux essais sur 503 (`memory_limiter`) ne sont plus faits par HAProxy mais par l'agent, sur la même connexion.
+
+### 9.29 Connecteur `count` : il bloque le pipeline de logs si son exportateur est lent
+
+Un connecteur (`count/flow`) passe les données au pipeline suivant dans le même appel. Sans file d'envoi non bloquante, l'exportateur au bout (`elasticsearch/telemetry`) fait attendre le récepteur `otlp`, donc la réponse à l'agent : ~10 s par moments, débit divisé par 30 (8.14). Correction : `sending_queue` en mémoire avec `wait_for_result: false` et `block_on_overflow: false` sur l'exportateur des métriques. Règle : tout exportateur alimenté par un connecteur branché sur le flux principal doit avoir une file qui ne bloque pas.
+
+### 9.30 Filtres XPath des abonnements WEC : pièges trouvés
+
+- **Filtre de date hors de `System[...]`** (WEC-02 requête 9, 4648) : `*[System[... EventID=4648]] and ... and (TimeCreated[...])` vise un `TimeCreated` placé à la racine de l'événement, qui n'existe pas. La requête est alors refusée ou ne renvoie jamais rien. `TimeCreated` doit être **dans** `System[...]`.
+- **EventID cherché dans le mauvais journal** : 4621 est écrit dans Security, mais WEC-02 (requête 28) et la config Winlogbeat le cherchaient dans System ; de même, 12 et 13 (Kernel-General) étaient cherchés dans Security par la config Winlogbeat. Un tel filtre est accepté par Windows mais ne trouve jamais rien.
+- **Commentaire qui ne correspond pas au filtre** : WEC-01 requête 6 annonce 4698 à 4702, mais le filtre s'arrête à 4701. Il faut lire le filtre, pas le commentaire.
+- **`Suppress` valable pour toute sa `<Query>`** : `*[EventData[Data[1]='S-1-5-18']]` (compte SYSTEM) écarte les événements de toutes les `Select` de la même requête. Si on le fusionne dans une requête Security commune, il supprime aussi la plupart des 4624 ; il faut le garder dans une `<Query>` séparée.
+- **`taskhost.exe` remplacé par `taskhostw.exe`** depuis Windows 8 : une exclusion sur l'ancien nom ne filtre plus rien.
+- **Longueur des filtres** : Windows refuse un `Select` qui a trop de conditions (une vingtaine). Au-delà, découper en plusieurs `Select` dans la même requête.
+- **Rejouer les filtres avec un compte non administrateur** : Security, CAPI2 et les journaux SMB répondent « accès refusé » (`Attempted to perform an unauthorized operation`), ce qui n'indique pas un filtre invalide. L'agent, qui tourne en SYSTEM, les lit normalement.
+- **`otelcol-contrib validate` ne teste pas les filtres XPath** : Windows ne les vérifie qu'au moment de l'abonnement, au démarrage de l'agent. Les rejouer avec `Get-WinEvent -FilterXml` (7.21).
+
+### 9.31 Redémarrage de la machine `otel-gateway` : HAProxy et les gateways ne repartent pas
+
+La machine OrbStack `otel-gateway` a redémarré le 23/12 à 20 h 42. HAProxy et les gateways ne sont pas relancés, car ce sont des unités temporaires (`systemd-run`) et HAProxy n'est pas activé au démarrage. En revanche, le service `otelcol-contrib` (ancienne gateway soc-lab, **activé au démarrage**) redémarre, et `run-gateway.sh` refuse alors de se lancer.
+
+Conséquences :
+- l'agent n'a pas pu envoyer de la soirée du 23/12 au lendemain matin ;
+- les journaux en bookmark reprennent là où ils s'étaient arrêtés ; les autres reprennent à partir du redémarrage de l'agent.
+
+Remise en route du 24/12 :
+1. `systemctl stop otelcol-contrib`, sans le désactiver au démarrage ;
+2. `./otel-gateway/run-gateway.sh 3`.
+
+Les files persistantes des gateways (jusqu'à 9,6 Mo) ont ensuite été vidées vers Kafka. Remède durable : 13.
+
+**Logstash sur logstash-1** tourne en processus lancé à la main (`/DATA/logstash`), pas en service systemd : `systemctl is-active logstash` répond `inactive` même quand il tourne. Pour vérifier, utiliser l'API `curl 127.0.0.1:9600/_node/stats/pipelines`.
+
 ---
 
 ## 10. Exploitation : vérifier, mesurer, dépanner
@@ -4795,6 +6376,8 @@ curl -s -u "elastic:$P" -H 'kbn-xsrf: true' -X DELETE http://localhost:5601/api/
 curl -s --cacert certs/ca.crt -u "elastic:$P" -X DELETE "https://localhost:9200/_data_stream/logs-windowseventlogreceiver_gw_kafka.otel-default"
 ```
 
+Version 0.166 : gateways arrêtées, `cp /opt/otelcol-gw/bin/otelcol-contrib-0.166.0 /opt/otelcol-gw/bin/otelcol-contrib`, `run-gateway.sh 3` ; agent : tâche arrêtée, `C:\otelcol-contrib\otelcol-contrib-0.166.0.exe` copié sur `otelcol-contrib.exe`, tâche relancée. HAProxy en mode http (TLS terminé) : version précédente de `otel-gateway/haproxy.cfg` et ligne du certificat dans `run-gateway.sh`.
+
 Sortie Splunk seule : retirer `"pool1-splunk_out"` de `send_to` dans `pool1-gw_kafka_in.conf` et republier. Une seule gateway : `run-gateway.sh 1` (HAProxy reste devant, l'adresse des agents ne change pas).
 
 Agent, dans la VM, en administrateur : revenir à une config précédente avec `contrib-gw-apply-admin.ps1 -Config C:\otelcol-contrib\agent-gw.yaml.bak-<date>`, ou désinstaller :
@@ -4812,13 +6395,14 @@ Get-Process otelcol-contrib -ErrorAction SilentlyContinue | Stop-Process
 |---|---|---|
 | Kafka | 1 nœud, PLAINTEXT, réplication 1 | ≥ 3 brokers, SASL_SSL (SCRAM), `replication.factor` 3, `min.insync.replicas` 2 |
 | Gateways | 3 processus sur 1 machine, unités transitoires, derrière 1 HAProxy | pool de N VM (≥ 2 par site), services systemd permanents ; répartiteur redondant (VIP L4 ou paire HAProxy + keepalived) |
-| Acquittement de la gateway | après écriture dans Kafka (pas de `batch`) | idem ; Kafka `acks=all` avec `min.insync.replicas` 2 |
+| Acquittement de la gateway | après écriture dans la file persistante sur disque (2 Gio par gateway), puis Kafka `acks=all` | idem, sur un disque fiable (une VM détruite emporte sa file) ; Kafka `min.insync.replicas` 2 |
+| Répartiteur | 1 HAProxy en passthrough TLS (mode tcp) | VIP L4 ou paire HAProxy en passthrough (keepalived) ; certificat porté par les gateways |
 | Certificat gateway | CA du lab, IP dans le certificat | CA d'entreprise, nom de la VIP ; agents avec `include_system_ca_certs_pool: true` |
 | Jeton | un seul | un par site ou par OU, liste `tokens` sur la gateway, rotation |
-| Agent | 1 exportateur, 33 récepteurs filtrés par XPath, `start_at: end`, `agent.id` fixe | 1 exportateur vers la VIP, requêtes XPath par rôle (`query`), `agent.id` lu sur le poste, déploiement MSI + configuration par GPO/SCCM/Intune |
+| Agent | 1 exportateur (file en mémoire, `wait_for_result`), 33 récepteurs filtrés par XPath, `start_at: end`, `agent.id` = MachineGuid | 1 exportateur vers la VIP, requêtes XPath par rôle (`query`), `agent.id` lu sur le poste, déploiement MSI + configuration par GPO/SCCM/Intune |
 | Logstash | tas de 512 Mo, file mémoire sur `*_in`, file persistée sur `splunk_out` | tas dimensionné, file persistée et DLQ, `document_id` déterministe contre les doublons |
 | Splunk | 1 instance, HEC sans accusé (useACK), certificat auto-signé non vérifié | indexeurs Splunk de production, HEC derrière répartiteur, certificat PKI vérifié ; pour « aucune perte » : HEC avec accusé (Splunk Connect for Kafka ou collecteur OTel `splunk_hec`) et dédoublonnage avant Splunk |
-| Agent : reprise après plantage | `start_at: end`, sans signet (perte, 8.11) | signet `storage` par récepteur, pas de `batch` en mémoire |
+| Agent : reprise après plantage | bookmark sur 7 journaux critiques, pas de processeur `batch` ; perte d'une lecture par journal si arrêt pendant une panne (9.27) | idem + journaux Windows agrandis par GPO ; selon l'exigence : `max_reads` réduit ou file sur disque pour les journaux critiques |
 | Champs | événement OTel tel quel (`body.structured`, `attributes`, `resource`) + ligne `snr` | idem ; ou format Winlogbeat + `pipeline => "winlogbeat-<version>-routing"` si les règles et tableaux de bord l'exigent |
 
 ---
@@ -4827,9 +6411,9 @@ Get-Process otelcol-contrib -ErrorAction SilentlyContinue | Stop-Process
 
 **Objectif : ni perte ni doublon jusqu'à Splunk.**
 
-1. **Agent sans perte au plantage (8.11) :** bookmark en place depuis le 18/12 sur les journaux critiques (Security, System, Windows PowerShell, PowerShell/Operational) ; reste la file d'envoi (point 2), puis refaire `agent-crash-admin.ps1`.
-2. **File d'envoi de l'agent (rappel demandé le 18/12)** : avec le bookmark seul et la file en mémoire, ce qui est dans `batch` ou dans la file est perdu au plantage. Choisir : file sur disque pour les journaux critiques (exportateur dédié, `sending_queue` + `storage` + `batch` dans la file), ou pipeline critique synchrone (sans `batch`, `sending_queue.enabled: false`).
-3. **Exportateurs `debug`** : à retirer de l'agent (journal `agent-gw.log` de 650 Mo le 18/12, jamais vidé) et des gateways.
+1. **Fenêtre de perte de l'agent (9.27, choix en attente)** : l'accepter, réduire `max_reads` sur les journaux critiques, ou file sur disque pour les seuls journaux critiques. (La file d'envoi de l'agent, rappel du 18/12, est traitée : file en mémoire avec `wait_for_result`, 7.1.)
+2. **Journaux Windows agrandis par GPO** (Security 512 Mo à 1 Go, PowerShell/Operational 256 Mo) : c'est le tampon de l'agent pendant une panne de la gateway.
+3. **Exportateurs `debug`** : retirés de l'agent et des gateways le 18/12 ; `agent-gw.log` garde ses 803 Mo, à archiver ou supprimer.
 4. **Winlogbeat (sans lien avec la chaîne OTel)** : `logs-windows.winlogbeat-default` refuse des documents, le pipeline d'ingestion `winlogbeat-9.5.4-routing` n'existe pas (40 676 refus au 18/12) : le recréer ou retirer `pipeline =>` de la sortie.
 5. **Catégorie Snare** : option 1 (table des sous-catégories Security sur le numéro de tâche du XML, 9.23).
 6. **Supervision :** télémétrie de l'agent en place (18/12) ; connecteur `count` par `host.name` / `event.channel` sur les gateways (même chemin vers Elasticsearch) ; règles d'alerte à partir des modèles de l'intégration ; script de réconciliation ES ↔ Splunk par `event_uid`.
@@ -4838,11 +6422,11 @@ Get-Process otelcol-contrib -ErrorAction SilentlyContinue | Stop-Process
 9. **Logstash :** file persistée et DLQ sur `pool1-gw_kafka_in` ; `document_id` = `event.fingerprint` dans `elasticsearch_out` (doublons Elasticsearch supprimés, y compris à la republication depuis Kafka).
 10. **Elasticsearch :** rôle `logstash_writer` dans `roles.yml` (9.22).
 11. **Format Snare (questions au SOC) :** choix pour la catégorie (9.23) ; date en UTC ou en heure locale ; utilisateur `elk` ou `WIN11-ELK\elk` ; valeurs attendues du champ 11 (`Success Audit`, `Information`…) ; lignes Snare de référence à comparer.
-12. **Tests restants :** arrêt brutal de la VM ; nouvel essai Logstash → Splunk (HEC indisponible) ; montée en charge (nombre de gateways) ; endurance (`--rate 100 --duration 3600`) ; gros événements (limite Kafka de 1 Mo, `--synthetic-kb 900`).
-13. **Nettoyage des tests du 11/12 :** data stream `logs-loadtest_gw_kafka.otel-default` ; 6 événements `New-WinEvent` (`elk-suppress-test-142001`) dans Elasticsearch ; exportateurs `debug` (agent et gateways).
+12. **Tests restants :** arrêt brutal de la VM hors panne (redémarrage pendant une panne : 8.13) ; nouvel essai Logstash → Splunk (HEC indisponible) ; montée en charge (nombre de gateways) ; endurance (`--rate 100 --duration 3600`) ; gros événements (limite Kafka de 1 Mo, `--synthetic-kb 900`).
+13. **Nettoyage des tests du 11/12 :** data stream `logs-loadtest_gw_kafka.otel-default` ; 6 événements `New-WinEvent` (`elk-suppress-test-142001`) dans Elasticsearch  (exportateurs `debug` : retirés le 18/12).
 14. **Nettoyage des essais du 07/12 :** supprimer les 24 documents « lot » `otlp_json` du data stream `.otel` et les refus du failure store (désormais indexés dans le data stream brut).
 15. **Identifiant machine dans l'empreinte :** `host.id` (MachineGuid, par `resourcedetection`) dans `event_uid`, et `document_id` = `event.fingerprint` dans `elasticsearch_out` (doublons ES supprimés).
-16. **Agent sans valeurs propres au poste :** `agent.id` depuis `resourcedetection` (`host.id` = MachineGuid), `agent.version` par une variable posée au lancement.
+16. **Agent sans valeurs propres au poste :** `agent.id` = `host.id` (MachineGuid) **fait le 18/12** ; reste `agent.version`, valeur fixe (0.167.0) à changer à chaque mise à jour.
 17. **XML brut selon la demande du SOC :** `filter/security` lit le body depuis le 11/12 ; `include_log_record_original` reste sur l'agent. Si le SOC n'en veut pas (ou seulement pour certains journaux), le retirer sur la gateway, avant `transform/passthrough` (−31 % de volume) :
    ```yaml
    transform/xml:
@@ -4852,8 +6436,25 @@ Get-Process otelcol-contrib -ErrorAction SilentlyContinue | Stop-Process
        # ou seulement hors Security :
        # - delete_key(log.attributes, "log.record.original") where log.attributes["event.channel"] != "Security"
    ```
-18. **Sécurité de Kafka :** SASL_SSL (SCRAM) côté gateway et côté Logstash.
+18. **Sécurité de Kafka :** SASL_SSL (SCRAM) côté gateway et côté Logstash : seul tronçon en clair de la chaîne (5).
 19. **Gateways et HAProxy permanents :** unités systemd définitives, service haproxy activé ; en production, répartiteur redondant.
 20. **VM Windows sur le cluster recréé :** réinscrire l'agent Fleet, recréer la clé de `proc-sampler` (passée par fichier, voir 9.12).
 21. **Journaux désactivés :** les activer par GPO avant le démarrage de l'agent (9.18).
 22. **Licence :** prévoir la licence Basic et des pipelines Logstash en fichiers locaux, ou une licence payante, avant l'expiration du 06/01/2027.
+23. **`loadtest.py`** : attendre la vidange des files des gateways avant de compter (faux « PERTES » sur panne de Kafka, 8.13).
+24. **Certificat de HAProxy** : supprimer `/etc/haproxy/certs/otel-gateway.pem` (clé privée de la gateway, inutile en passthrough).
+25. **Chiffrement au repos et HEC** : disques des gateways (file persistante en clair), de Kafka, de Logstash, d'Elasticsearch, de Splunk ; HEC avec certificat vérifié (`ssl_verification_mode => "full"`).
+26. **Logstash** : tas de 512 Mo insuffisant (plantage `OutOfMemoryError` le 18/12, entrée Beats `pool1-winlog_in`) : agrandir le tas ou séparer les pipelines.
+27. **Délai d'envoi de l'agent** : passer `sending_queue.batch.flush_timeout` à 5 s et `min_size` à 100 (= `max_reads`), pour diviser par 5 le nombre de requêtes sans ralentir les rafales (8.14).
+28. **Pilote de 50 à 100 postes** : mesurer le débit réel par poste et par journal (`otelflow`) et recalculer le nombre de gateways (8.14).
+29. **Kafka et Logstash pour 65 000 postes** : partitions, brokers, nombre de Logstash et tas, à dimensionner sur le débit du pilote.
+30. **Choix de la config de l'agent (7.20)** entre Winlogbeat, WEC et fusion. La fusion est installée sur la VM pour les tests.
+    - Si le volume compte, reprendre les filtres WEC, plus restrictifs : pare-feu limité à 5 EventID, 4662 limité à la Task 14080, compte SYSTEM exclu de 4672 et des autres EventID de WEC-02 requête 8.
+    - Vérifier 5178 dans Security.
+31. **Tests de la migration WEC (8.15)** :
+    - provoquer 4720, une connexion RDP entrante et sortante, un plantage d'application, un `runas` (4648) et une clé de registre auditée (4657), puis vérifier leur arrivée dans Elasticsearch et Splunk ; la campagne `test-receivers-admin.ps1` peut être adaptée pour prendre une variante en paramètre ;
+    - faire passer la variante WEC seule par le même test.
+32. **`event_data.ProcessName` absent dans Elasticsearch** pour 4648, alors qu'il est présent dans le XML d'origine : vérifier le `keep_keys` de la gateway et le mapping.
+33. **Abonnements WEC (7.19) à vérifier avant tout déploiement** : en-tête de WEC-01 reconstitué ; `AllowedSourceDomainComputers = (A;;GA;;;NS)` (NETWORK SERVICE ; la valeur habituelle est `(A;;GA;;;DC)`, ordinateurs du domaine).
+34. **Présentation des filtres** : appliquer `fmt_queries.py` à la config de référence `windows/configotel-win-modif.yml`, ou adopter la variante retenue comme nouvelle référence.
+35. **Machine `otel-gateway` au redémarrage (9.31)** : désactiver `otelcol-contrib` (soc-lab) au démarrage, et lancer HAProxy et les gateways en unités systemd permanentes (point 19).
